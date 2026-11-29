@@ -1,0 +1,98 @@
+# Castle Bots changelog
+
+Summarized from `DESIGN.md`. Dates are America/Denver (Mountain Time).
+
+## v0.6.9 (2026-11-28)
+
+Public-test build. The F7 character picker is no longer limited to the 32 built-in knights. It reads the character IDs the game offers at character select, then looks up names for any Character Creator or Steam Workshop add-on (up to 10 extra slots) from the same files the game uses. The menu counter shows the real total (for example 2/34). Replacing a character in a slot keeps the same ID and picks up the new name from those files. Slot-to-name order and locking in a custom skin for a bot are best-effort and may still be wrong in some cases.
+
+## v0.6.8 (2026-11-28)
+
+- Sandwich doors: a beefy bot walks into the door zone and taps fresh X presses (the door ignores a held X) while teammates stay out of the way.
+- Grey statues and wooden crates: when no enemies are close, one bot walks over, breaks the object (including crates in a back-wall corner), and grabs the drop.
+- Boss sandwiches: in a boss fight, bots eat a sandwich and melee. If a sandwich door is coming up, one bot keeps a sandwich for it.
+- Factory goo streams: a bot in a stream holds LT, facing the flow, and moves toward the upper clear path until it is out.
+- Acid pit and crushers: stay on the walkway, climb out of the acid by the shortest route, skip revives deep in the acid, and step out from under a dropping crusher. The acid pool itself is not named in the game data, so its edges are inferred from the crushers.
+- Magic-weak armored brutes: bots in range open with magic when they have mana, and melee between casts.
+- Shovel digging: bots without a shovel pick one up when it is safe. A bot with a shovel goes to the nearest X near the player, one bot per spot, switches to the shovel, presses B, then taps B through the prompt until the item pops out, grabs it, and switches back. Nearby distant enemies do not cancel a dig; a close enemy does, unless the bot is already mashing B. Bots do not swing the shovel in a fight.
+- Sand worm / antlion escape: a grabbed bot alternates left and right (holding one direction does not work) until free, then walks clear of the burrow. Nearby teammates attack the worm to help.
+
+## v0.6.7 (2026-11-28)
+
+Parade and Lava World reliability. Removed leftover low-health "cower" / LT-guard behavior. Potions are no longer blocked by combo input. Bots drink more reliably when hurt, and Lava World work includes geyser recovery so they are not left helpless after a toss. (Potion *stock* of 4–5 in shops is still not in this line.)
+
+## v0.6.6 (2026-11-28)
+
+Catapult rider taps X about 450 ms after the power meter starts, so the shot actually fires.
+
+## v0.6.5 (2026-11-28)
+
+Catapults are found by clip name instead of the object list (the object-list scan never saw them). Adds a post-launch trigger, and skips mounting on level 28.
+
+## v0.6.4 (2026-11-27)
+
+Layered AI improvements on top of the existing jump and attack logic, including earlier work on shops, items, and level habits. See `DESIGN.md` §26.
+
+## v0.6.3 (2026-11-27)
+
+Shop buying: potions when the bot is short, bombs when short, only while the player is nearby. Other v0.6.3 level and item work is in `DESIGN.md` §25 / §22.i.
+
+## v0.6.2 (2026-11-27)
+
+Follow-up combat and level work from the v0.6.1 plan (sections 22.e–22.h): tighter fight behavior, items, and camp / follow fixes. See `DESIGN.md` §24.
+
+## v0.6.1 (2026-11-20)
+
+Fixes from the first v0.6.0 live run: input and mode issues that showed up in real levels. See `DESIGN.md` §22.
+
+## v0.6.0 (2026-11-20)
+
+First "full AI" pass built from the post-v0.5.6 research: follows, fights, uses magic and items, shops at a basic level, handles doors, pickups, and a first set of level / boss habits. See `DESIGN.md` §21.
+
+## v0.5.6
+
+Doors, and a virtual-keyboard path in the pause menu so bots can confirm prompts.
+
+## v0.5.5
+
+All bots cut grass and break objects, with one bot per target so they do not pile onto the same barrel.
+
+## v0.5.4
+
+Weapon-wall variety at the Blacksmith.
+
+## v0.5.3
+
+Bots idle while the game is paused or in menus. First Blacksmith weapon-wall support.
+
+## v0.5.2
+
+Grass, food, and gold pickups.
+
+## v0.5.1
+
+Controller port mapping fix, input tracking, level-gated combos, and a hold on shop buying (buying came back later in v0.6.3).
+
+## v0.5.0
+
+First real in-level AI (`src/botai.cpp`): regroup, revive, fight, pick up a better weapon, break objects, and follow.
+
+## v0.4.5
+
+Diagnostics default to off. Default menu characters are Red / Blue / Orange. The character cycle skips knights the lobby does not offer.
+
+## v0.4.4
+
+Replaced expensive `VirtualQuery` pointer checks with guarded memory reads so state reading stays cheap on Windows. Character-select navigation uses feedback from the portrait instead of blind scrolling.
+
+## v0.4.3
+
+Faster, safer Flash name-table indexing, a more reliable search for the game VM context, and a circuit breaker if state reading is too expensive. Bots can still join at character select even before state locks on.
+
+## v0.4.2
+
+State-reader performance: lock onto the Flash context that actually has `_root.loader`, budget work across frames, and a proper join / leave flow at character select. Mid-game drop-in / drop-out is not supported on PC.
+
+## v0.4 / v0.4.1
+
+First playable hook: a proxy `dinput8.dll`, virtual pads, Flash state reading, and an ImGui F7 menu. Early state reads were too slow and often missed the game context; later 0.4.x releases fix that.

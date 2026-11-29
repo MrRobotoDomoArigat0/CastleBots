@@ -1,0 +1,32 @@
+# Build output
+/out/
+/build/
+*.o
+*.dll
+*.exe
+*.a
+*.lib
+
+# Tests
+/test/*.exe
+/test/*.out
+/test/*.log
+/test/*.dll
+/test/_roster_test/
+/_roster_test/
+
+# Logs and local data
+/logs/
+*.log
+*.bak
+
+# Tooling / OS
+.wine/
+.wine32/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.user
+.vscode/
+.idea/
