@@ -28,6 +28,7 @@
 #include "mhutil.h"
 #include "botconfig.h"
 #include "log.h"
+#include "gamediag.h"
 
 namespace castlebots {
 
@@ -247,6 +248,7 @@ static bool ArrayAt(BYTE* arr, int i, AsVal& v) {
 // Index of the active context's interned names, built incrementally under the frame budget.
 enum { kIdxSize = 1 << 17 };
 static BYTE*  g_namesTable = nullptr;
+static DWORD  g_sigIds[5] = {}, g_sigHash[5] = {}; static bool g_sigOk = false;   // v0.7.2e names signature
 static WORD*  g_idx = nullptr;
 static DWORD* g_idxHash = nullptr;          // full hash per slot (skips strcmp on mismatches)           // open addressing: name id per slot (0 = empty)
 static char** g_idxStrs = nullptr;
@@ -278,7 +280,7 @@ static void NamesSelect(BYTE* T) {          // switch the index to another names
     memset(g_names, 0, sizeof(g_names));
     if (g_idx) memset(g_idx, 0, kIdxSize * sizeof(WORD));
     if (g_idxHash) memset(g_idxHash, 0, kIdxSize * sizeof(DWORD));
-    g_idxStrs = nullptr; g_idxDone = 0; g_idxTarget = 0;
+    g_idxStrs = nullptr; g_idxDone = 0; g_idxTarget = 0; g_sigOk = false;
 }
 
 // Index more names (until the table is covered or the time cap is hit). True when complete.
@@ -318,6 +320,34 @@ static bool NamesIndexStep() {
     return g_idxDone >= count;
 }
 static bool NamesComplete() { return g_idxStrs && g_idxDone >= g_idxTarget && g_idxTarget; }
+
+// v0.7.2e: a signature of the indexed names (a few ids and their text), taken when the index completes. If the game movie is reloaded
+// (quit to the title and start again) its names table can come back at the SAME address with other contents; the pointer check in
+// NamesSelect can't see that, and every name id from the old index would then silently resolve to nothing or to the wrong member
+// ("no character select data" until the next game start). Compare the signature each tick and re-index when it no longer matches.
+static void NamesForget() {
+    g_namesTable = nullptr; memset(g_names, 0, sizeof(g_names));
+    if (g_idx) memset(g_idx, 0, kIdxSize * sizeof(WORD));
+    if (g_idxHash) memset(g_idxHash, 0, kIdxSize * sizeof(DWORD));
+    g_idxStrs = nullptr; g_idxDone = 0; g_idxTarget = 0; g_sigOk = false;
+}
+static DWORD SigHashOf(BYTE* T, DWORD id) {
+    DWORD count = 0; char** strs = nullptr;
+    if (!Rd(T + 0x14, count) || !Rd(T + 0x1c, strs) || id >= count || !Readable(strs, (id + 1) * sizeof(char*))) return 0;
+    const char* p = strs[id];
+    return (p && SafeStr(p, 256) && *p) ? Fnv(p) : 0;
+}
+static bool NamesSigCheck() {      // true = still the same names (or nothing to compare yet)
+    if (!g_namesTable || !NamesComplete()) return true;
+    if (!g_sigOk) {
+        DWORD d = g_idxDone; if (d < 8) return true;
+        g_sigIds[0] = 1; g_sigIds[1] = 2; g_sigIds[2] = 3; g_sigIds[3] = d / 2; g_sigIds[4] = d - 1;
+        for (int k = 0; k < 5; ++k) g_sigHash[k] = SigHashOf(g_namesTable, g_sigIds[k]);
+        g_sigOk = true; return true;
+    }
+    for (int k = 0; k < 5; ++k) if (SigHashOf(g_namesTable, g_sigIds[k]) != g_sigHash[k]) return false;
+    return true;
+}
 
 static WORD LookupName(const char* s) {
     if (!g_idx || !g_idxStrs) return 0;
@@ -382,7 +412,7 @@ static void LogCell(BYTE* o, const char* name) {
     WORD id = Name(name);
     BYTE* cell = (o && id) ? TableFind(o + 4, id) : nullptr; DWORD c[3] = {};
     if (cell) Rd(cell, c);
-    Log("state: lookup '%s': name id %u, %s (words %08lx %08lx %08lx)", name, (unsigned)id, !id ? "name not in the table" : !cell ? "not a property of _root" : "found",
+    LogDiag("state: lookup '%s': name id %u, %s (words %08lx %08lx %08lx)", name, (unsigned)id, !id ? "name not in the table" : !cell ? "not a property of _root" : "found",
         (unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2]);
 }
 static bool SameFn(BYTE* o, const char* prop, DWORD fnPtr) { DWORD p = 0, t = 0; return fnPtr && RawCell(o, prop, p, t) && p == fnPtr; }
@@ -460,6 +490,8 @@ static void FillPlayer(BYTE* p, int num, GsPlayer& o) {
     if (BYTE* hp = GetObj(p, "hud_pt")) {
         o.hudActive = GetBool(hp, "active"); o.bow = ArrayInt(hp, "item_unlocks", 1, 0) != 0;
         o.shovel = ArrayInt(hp, "item_unlocks", 2, 0) != 0;
+        o.boomerang = ArrayInt(hp, "item_unlocks", 3, 0) != 0;   // v0.7.0 boomerang (equippeditem 3)
+        o.horn = ArrayInt(hp, "item_unlocks", 6, 0) != 0;        // v0.7.0 horn (equippeditem 6)
         if (BYTE* au = GetObj(hp, "animal_unlocks")) {          // v0.6.2: which animal orbs this player may pick up
             o.animalUnlocksKnown = true;
             for (int t = 1; t < 32; ++t) { AsVal v; if (ArrayAt(au, t, v) && v.type != kTUndef && Truthy(v)) o.animalUnlocks |= 1u << t; }
@@ -475,6 +507,11 @@ static void FillPlayer(BYTE* p, int num, GsPlayer& o) {
     o.digging = o.clipFrame == 118 || o.clipFrame == 119;   // "dig" / "dig2"
     o.digMash = o.clipFrame == 119 && o.bodyFrame >= 34 && o.bodyFrame < 39;  // B prompt, f_ShovelMash
     o.antlion = o.clipFrame == 163;   // "antlion": sand worm has the player
+    o.flag = (int)GetNum(p, "flag", 0);   // v0.7.0 arena team
+    o.arrowSpeed = GetNum(p, "arrow_speed_x", 0);   // v0.7.2
+    o.grappling = GetObj(p, "grappler") != nullptr;
+    o.boomOut = GetBool(p, "boomeranged");
+    o.frozen = o.clipFrame == 84 || o.clipFrame == 85;   // v0.7.0 "freeze" / "freeze_beefy" (ice block): body frames 8..16 R,L,R,...
     if (BYTE* cap = GetObj(p, "captor")) {
         o.captor = true;
         o.captorX = GetNum(cap, "x"); o.captorY = GetNum(cap, "y");
@@ -502,6 +539,7 @@ struct Job {
     BYTE* ctx = nullptr;
     GameSnapshot s;
     DWORD fnBarrel = 0, fnRoundTable = 0, fnChair = 0, fnDummy = 0, fnObjCheck = 0, fnGeneral = 0, fnTombstone = 0;   // _root function objects
+    DWORD fnGenerator = 0;               // v0.7.0 _root.f_HitGenerator (purple crystals in LEVEL53/55/56 boss rooms)
     int dumpN = 0; char dump[24][120];   // objectN summary for the level-entry log
     BYTE* bossChest = nullptr;           // game.bosschest (giant chest after a boss)
     bool chestSeen = false;
@@ -553,13 +591,171 @@ static void ScanLandings(const Roots& r, GameSnapshot& s) {
         ++s.bombLandCount;
     }
 }
+// ---------------------------------------------------------------- v0.7.0 Back Off Barbarian
+// Separate movie (LOBBY f_ExitLobby: QuitTo("backoffb.cok6")). _root.o_game: o_level (a_tiles, n_minX/n_minY/n_maxX/n_maxY,
+// n_width, n_height; index = x-minX + (y-minY)*width), a_actors (16: b_isActive, b_isPlayer, b_isEnemy, n_portIndex,
+// n_tileX/n_tileY; while moving n_tileX/Y is the DESTINATION tile and mc_prevTile the origin), a_playerInfos,
+// mc_potion (extra life pickup, n_tileX/Y), b_isGameStarted, b_isGameOver.
+// Tile: b_hasCollision, n_button (0..3), n_tileType (tile graphic frame; 7 = "lava").
+static GameSnapshot g_bobPre;
+static void ReadBob(BYTE* og, GameSnapshot& s) {
+    DWORD tick = s.tick;
+    s = GameSnapshot(); s.tick = tick;
+    s.bob = true;
+    s.bobStarted = GetBool(og, "b_isGameStarted");
+    s.bobOver = GetBool(og, "b_isGameOver");
+    BYTE* lv = GetObj(og, "o_level");
+    BYTE* tiles = lv ? GetObj(lv, "a_tiles") : nullptr;
+    if (lv && tiles) {
+        s.bobMinX = (int)GetNum(lv, "n_minX"); s.bobMinY = (int)GetNum(lv, "n_minY");
+        int mx = (int)GetNum(lv, "n_maxX"), my = (int)GetNum(lv, "n_maxY");
+        s.bobW = mx - s.bobMinX; s.bobH = my - s.bobMinY;
+        if (s.bobW < 0) s.bobW = 0; if (s.bobH < 0) s.bobH = 0;
+        if (s.bobW > 20) s.bobW = 20; if (s.bobH > 20) s.bobH = 20;
+        for (int y = 0; y < s.bobH; ++y) for (int x = 0; x < s.bobW; ++x) {
+            int idx = x + y * s.bobW;
+            AsVal v; BYTE* t = (ArrayAt(tiles, idx, v) && v.obj) ? v.obj : nullptr;
+            if (!t) { s.bobBlocked[idx] = 1; s.bobButton[idx] = 0; s.bobLava[idx] = 0; continue; }
+            int tt = (int)GetNum(t, "n_tileType", 0);
+            s.bobBlocked[idx] = (GetBool(t, "b_hasCollision") || tt <= 1) ? 1 : 0;
+            AsVal bv; s.bobButton[idx] = (Get(t, "n_button", bv) && bv.type != kTUndef) ? (unsigned char)((int)Num(bv, 0) & 3) : 0;
+            s.bobLava[idx] = tt == 7 ? 1 : 0;
+        }
+    }
+    BYTE* acts = GetObj(og, "a_actors");
+    int na = (int)GetNum(og, "n_numActors", 0); if (na > 16) na = 16;
+    s.bobActorCount = 0;
+    for (int i = 0; acts && i < na && s.bobActorCount < 32; ++i) {
+        AsVal v; BYTE* a = (ArrayAt(acts, i, v) && v.obj) ? v.obj : nullptr;
+        if (!a || !GetBool(a, "b_isActive")) continue;
+        auto& A = s.bobActors[s.bobActorCount++];
+        A = GameSnapshot::BobActor{};
+        A.used = true;
+        A.player = GetBool(a, "b_isPlayer");
+        A.enemy = GetBool(a, "b_isEnemy");
+        A.port = A.player ? (int)GetNum(a, "n_portIndex", -1) : -1;
+        A.tx = (int)GetNum(a, "n_tileX"); A.ty = (int)GetNum(a, "n_tileY");
+        A.moving = GetBool(a, "b_isMoving");
+        if (BYTE* pt = GetObj(a, "mc_prevTile")) { A.prev = true; A.ptx = (int)GetNum(pt, "n_tileX"); A.pty = (int)GetNum(pt, "n_tileY"); }
+    }
+    if (BYTE* po = GetObj(og, "mc_potion")) { s.bobPotion = true; s.bobPotionOk = true; s.bobPotionX = (int)GetNum(po, "n_tileX"); s.bobPotionY = (int)GetNum(po, "n_tileY"); s.bobPotionLife = GetNum(po, "f_lifeTimer", -1); }
+}
+
+static const char* StrOf(const AsVal& v) {
+    if (v.type != kTStr) return nullptr;
+    if (v.obj && SafeStr((char*)v.obj, 64)) return (char*)v.obj;
+    if (v.bits && SafeStr((const char*)(uintptr_t)v.bits, 64)) return (const char*)(uintptr_t)v.bits;
+    return nullptr;
+}
+// v0.7.0 world map: loader.map -> unnamed child (the node layer) -> unnamed cursor (children c1..c4, property goal).
+static int g_mapNodesScanned = 0;
+static BYTE* s_cursorParent = nullptr;   // v0.7.2b: the clip holding the cursor = MAP_NEW's zone._parent (node103, insanetext)
+static BYTE* FindMapCursor(BYTE* loader) {
+    static BYTE* s_cursor = nullptr; static BYTE* s_for = nullptr; static DWORD s_triedAt = 0;
+    WORD idC1 = Name("c1"), idGoal = Name("goal"), idAction = Name("action");
+    if (!loader || !idGoal) return nullptr;
+    if (s_for == loader && s_cursor && TableFind(s_cursor + 4, idGoal)) return s_cursor;
+    if (s_for != loader) { s_triedAt = 0; }
+    s_for = loader; s_cursor = nullptr; s_cursorParent = nullptr;
+    DWORD now = GetTickCount();
+    if (s_triedAt && now - s_triedAt < 700) return nullptr;   // negative cache: the scan below is the expensive part
+    s_triedAt = now;
+    g_mapNodesScanned = 0;
+    // v0.7.2: breadth-first over the display list below _root.loader (depth <= 5, <= 900 clips). The cursor is the clip
+    // with the dynamic properties goal + action (f_GuyInit/f_Guy); c1..c4 are its placed children (Member finds those).
+    struct Q { BYTE* c; int d; BYTE* parent; };
+    static Q q[1024]; int h = 0, t = 0;
+    BYTE* first = nullptr;
+    BYTE* map = GetObj(loader, "map");
+    BYTE* roots[2] = { map, loader };
+    for (int ri = 0; ri < 2; ++ri) {
+        if (!roots[ri]) continue;
+        h = t = 0;
+        if (Rd(roots[ri] + 0xc8, first) && first) q[t++] = { first, 1, roots[ri] };
+        while (h < t && g_mapNodesScanned < 900) {
+            Q cur = q[h++];
+            for (BYTE* c = cur.c; c && g_mapNodesScanned < 900; ) {
+                ++g_mapNodesScanned;
+                if (TableFind(c + 4, idGoal) && (!idAction || TableFind(c + 4, idAction) || (idC1 && GetObj(c, "c1")))) { s_cursor = c; s_cursorParent = cur.parent; return c; }
+                if (cur.d < 5 && t < 1024) { BYTE* k = nullptr; if (Rd(c + 0xc8, k) && k) q[t++] = { k, cur.d + 1, c }; }
+                if (!Rd(c + 0xbc, c)) break;
+            }
+        }
+    }
+    return nullptr;
+}
+static void ReadWorldMap(const Roots& r, GameSnapshot& s) {
+    BYTE* mapClip = GetObj(r.loader, "map");
+    s.mapScan = mapClip ? 2 : 1;
+    BYTE* z = FindMapCursor(r.loader);
+    s.mapNodes = g_mapNodesScanned;
+    {   static int s_lastScan = -1; static BYTE* s_lastLoader = nullptr;
+        int cur = z ? 3 : s.mapScan;
+        if (cur != s_lastScan || r.loader != s_lastLoader) {
+            s_lastScan = cur; s_lastLoader = r.loader;
+            Log("state: world map reading: %s (%d clips scanned)", z ? "cursor found" : mapClip ? "loader.map is there but no cursor with goal/action found" : "no loader.map child (not the world map, or the movie is laid out differently)", g_mapNodesScanned);
+        }
+    }
+    if (!z) return;
+    BYTE* goal = GetObj(z, "goal");
+    if (!goal) return;
+    s.mapScan = 4;
+    s.mapKnown = true;
+    float zx = ClipProp(z, 0x4c, 0), zy = ClipProp(z, 0x4d, 0), gx = ClipProp(goal, 0x4c, 1e9f), gy = ClipProp(goal, 0x4d, 1e9f);
+    // v0.7.1: f_Goal lets players press accept once the cursor is within 40 px of the goal (it only snaps
+    // exactly onto it under 15 px), so match that instead of requiring the exact position.
+    float mdx = zx - gx, mdy = zy - gy;
+    s.mapAtGoal = mdx * mdx + mdy * mdy < 40.f * 40.f;
+    if (g_clipPropOff || gx > 1e8f) s.mapAtGoal = true;   // positions unreadable: the game ignores A while walking anyway
+    s.mapAction = GetBool(z, "action");
+    s.mapSelected = GetBool(z, "selected");
+    // v0.7.2b: which node is the Insane one? MAP_NEW f_MapInit: zone.node103.name = "insane", node103.ntext = 374 (its
+    // bottom-bar text id), f_SetNode(node103, 50). The string read (StrOf) failed in game ("node insane 0" while standing on it),
+    // so use signals that don't need a string: the goal is the node103 clip of the cursor's parent, or goal.ntext == 374;
+    // the string compare stays as a third way. insanetext (frame 1/2 on the node, "blank" elsewhere) is logged for diagnosis.
+    {
+        AsVal nv; bool byName = Get(goal, "name", nv) && StrOf(nv) && !strcmp(StrOf(nv), "insane");
+        bool byText = GetNum(goal, "ntext", -1) == 374.f;
+        BYTE* par = s_cursorParent;
+        BYTE* n103 = par ? GetObj(par, "node103") : nullptr;
+        bool byClip = n103 && n103 == goal;
+        s.mapGoalInsane = byName || byText || byClip;
+        s.mapInsaneHow = byClip ? 1 : byText ? 2 : byName ? 3 : 0;
+        s.mapGoalText = (int)GetNum(goal, "ntext", -1);
+        s.mapGoalLevel = (int)GetNum(goal, "level", -1);
+    }
+    static const char* kC[4] = { "c1", "c2", "c3", "c4" };
+    for (int i = 0; i < 4; ++i) if (BYTE* c = GetObj(z, kC[i])) s.mapIconInsane[i] = GetBool(c, "insane");
+}
+// v0.7.0 arena select menu: _root.loader.stats1["hud"+n].currentslot, _root.hudN.arenaselected
+static void ReadArenaMenu(const Roots& r, GameSnapshot& s) {
+    BYTE* st = GetObj(r.loader, "stats1");
+    if (!st) return;
+    bool any = false;
+    for (int n = 1; n <= 4; ++n) {
+        BYTE* hs = GetObj(st, Indexed("hud", n));
+        BYTE* hud = GetObj(r.root, Indexed("hud", n));
+        if (!hs) continue;
+        AsVal v;
+        if (!Get(hs, "currentslot", v) || v.type == kTUndef) continue;
+        any = true;
+        s.arenaSlot[n - 1] = (int)Num(v, 0);
+        s.arenaSel[n - 1] = hud && GetBool(hud, "arenaselected");
+    }
+    s.arenaMenu = any;
+}
+
 // Re-resolved at the start of every frame's work: objects can be freed between frames.
 static bool ResolveRoots(BYTE* ctx, Roots& r) {
     r = Roots{};
     BYTE* T = nullptr;
     if (!Rd(ctx + 0x2f2c, T) || T != g_namesTable || !Rd(ctx + 0x58, r.root) || !r.root) return false;
     r.loader = GetObj(r.root, "loader");
-    if (!r.loader) return false;
+    if (!r.loader) {
+        // v0.7.0: Back Off Barbarian replaces the whole movie (QuitTo("backoffb.cok6")); its root has o_game, no loader.
+        if (BYTE* og = GetObj(r.root, "o_game")) { ReadBob(og, g_bobPre); return true; }
+        return false;
+    }
     BYTE* game = GetObj(r.loader, "game");
     r.game2 = game ? GetObj(game, "game") : nullptr;
     r.sel = GetObj(r.loader, "selectscreen");
@@ -568,38 +764,38 @@ static bool ResolveRoots(BYTE* ctx, Roots& r) {
 
 static void LogSnapshot(const GameSnapshot& s) {
     if (s.inLevel) {
-        Log("state: level %d camera x %d (screen %d wide) | enemies %d (%d on screen) | pickups %d | breakables %d (%d grass, %d on screen)",
+        LogDiag("state: level %d camera x %d (screen %d wide) | enemies %d (%d on screen) | pickups %d | breakables %d (%d grass, %d on screen)",
             s.level, (int)s.gameX, (int)s.screenW, s.enemyCount, s.enemiesOnScreen, s.pickupCount, s.breakableCount, s.grassCount, s.breakablesOnScreen);
         for (int n = 0; n < 4; ++n) {
             const GsPlayer& p = s.players[n];
             if (!p.present) continue;
-            Log("state:   P%d port %d char %d %s%s pos (%d,%d) h %d hp %d/%d mp %d/%d lvl %d weapon %d (str %+d) face %+d%s%s",
+            LogDiag("state:   P%d port %d char %d %s%s pos (%d,%d) h %d hp %d/%d mp %d/%d lvl %d weapon %d (str %+d) face %+d%s%s",
                 p.num, p.port, p.charId, p.alive ? "alive" : "DOWN", p.human ? "" : " (cpu)", (int)p.x, (int)p.y,
                 (int)p.bodyY, (int)p.health, (int)p.healthMax, (int)p.magic, (int)p.magicMax, p.level, p.weapon,
                 p.weaponStrength, p.facing, p.jumping ? " jumping" : "", p.blocking ? " blocking" : "");
         }
         for (int i = 0; i < s.enemyCount && i < 4; ++i)
-            Log("state:   enemy %d at (%d,%d) hp %d%s", i + 1, (int)s.enemies[i].x, (int)s.enemies[i].y,
+            LogDiag("state:   enemy %d at (%d,%d) hp %d%s", i + 1, (int)s.enemies[i].x, (int)s.enemies[i].y,
                 (int)s.enemies[i].health, s.enemies[i].onScreen ? " on screen" : "");
         for (int i = 0; i < s.pickupCount && i < 3; ++i)
-            Log("state:   pickup type %d weapon %d at (%d,%d)%s", s.pickups[i].kind, s.pickups[i].weaponType,
+            LogDiag("state:   pickup type %d weapon %d at (%d,%d)%s", s.pickups[i].kind, s.pickups[i].weaponType,
                 (int)s.pickups[i].x, (int)s.pickups[i].y, s.pickups[i].onScreen ? " on screen" : "");
         for (int i = 0; i < s.breakableCount && i < 3; ++i)
-            Log("state:   %s at (%d,%d) hp %d%s", s.breakables[i].kind == 2 ? "grass" : "breakable", (int)s.breakables[i].x, (int)s.breakables[i].y,
+            LogDiag("state:   %s at (%d,%d) hp %d%s", s.breakables[i].kind == 2 ? "grass" : "breakable", (int)s.breakables[i].x, (int)s.breakables[i].y,
                 (int)s.breakables[i].health, s.breakables[i].onScreen ? " on screen" : "");
         for (int n = 0; n < 4; ++n) {
             const GsHud& h = s.hud[n];
-            if (h.present) Log("state:   hud%d port %d player %d frame %d profile %d", n + 1, h.port, h.hasPlayer, h.frame, h.profile);
+            if (h.present) LogDiag("state:   hud%d port %d player %d frame %d profile %d", n + 1, h.port, h.hasPlayer, h.frame, h.profile);
         }
         for (int i = 0; i < s.doorCount; ++i) {
             const GsDoor& d = s.doors[i];
-            if (d.kind == 1) Log("state:   door %d at (%d,%d) %s%s", d.num, (int)d.x, (int)d.y, d.open ? "open" : "closed", s.spawnPortal == d.num ? " (we came in here)" : "");
-            else Log("state:   exit zone %d at (%d,%d) half-size %dx%d%s", d.num, (int)d.x, (int)d.y, (int)d.w, (int)d.h, d.open ? "" : " (used)");
+            if (d.kind == 1) LogDiag("state:   door %d at (%d,%d) %s%s", d.num, (int)d.x, (int)d.y, d.open ? "open" : "closed", s.spawnPortal == d.num ? " (we came in here)" : "");
+            else LogDiag("state:   exit zone %d at (%d,%d) half-size %dx%d%s", d.num, (int)d.x, (int)d.y, (int)d.w, (int)d.h, d.open ? "" : " (used)");
         }
-        if (s.doorCount || s.startKnown) Log("state:   portals active %d, came in through door %d, walk-in spot %s(%d,%d)", s.portalsActive, s.spawnPortal,
+        if (s.doorCount || s.startKnown) LogDiag("state:   portals active %d, came in through door %d, walk-in spot %s(%d,%d)", s.portalsActive, s.spawnPortal,
                                             s.startKnown ? "" : "unknown ", (int)s.startX, (int)s.startY);
         for (int i = 0; i < s.storeCount; ++i)
-            Log("state:   store at x %d..%d y %d item %d gold %d mode %d", (int)s.stores[i].x, (int)(s.stores[i].x + s.stores[i].w),
+            LogDiag("state:   store at x %d..%d y %d item %d gold %d mode %d", (int)s.stores[i].x, (int)(s.stores[i].x + s.stores[i].w),
                 (int)s.stores[i].y, s.stores[i].item, s.stores[i].gold, s.stores[i].mode);
     }
     if (s.inLobby)
@@ -607,7 +803,7 @@ static void LogSnapshot(const GameSnapshot& s) {
             const GsLobbySlot& L = s.lobby[n];
             char list[272]; int o = 0; list[0] = 0;
             for (int i = 1; i <= L.numChars && i < kGsMaxChars && o < 250; ++i) o += wsprintfA(list + o, i > 1 ? ",%d" : "%d", L.chars[i]);
-            Log("state: lobby P%d %s active %d local %d port %d | portrait char %d (index %d of %d: %s) selected %d can_select %d overlay_visible %d",
+            LogDiag("state: lobby P%d %s active %d local %d port %d | portrait char %d (index %d of %d: %s) selected %d can_select %d overlay_visible %d",
                 n + 1, L.lobbyPlayerRead ? "lobby_player ok" : "lobby_player UNREAD", L.active, L.local, L.localPort,
                 L.playerType, L.charIndex, L.numChars, list, L.selected, L.canSelect, L.overlayVisible);
         }
@@ -646,6 +842,19 @@ static void CoreStep(const Roots& r, GameSnapshot& s, int k) {
             float w = GetNum(r.root, "scaled_screen_width", 0);
             if (w > 100) s.screenW = w;
             s.vsFight = GetBool(r.root, "vs_fight");
+            s.arenaBattle = GetBool(r.root, "arenabattle");   // v0.7.0
+            if (s.arenaBattle && r.game2) {
+                AsVal sm;
+                if (Get(r.game2, "specialmode", sm) && sm.type != kTUndef) s.arenaMode = (int)Num(sm, -1);
+                else s.arenaMode = (int)GetNum(r.root, "arena_mode", -1);
+                int tc = (int)GetNum(r.root, "total_chickens", 0); if (tc > 20) tc = 20;
+                for (int i = 1; i <= tc && s.chickenCount < 6; ++i) {
+                    BYTE* c = GetObj(r.game2, Indexed("chicken", i));
+                    if (!c || !GetBool(c, "active")) continue;
+                    auto& C = s.chickens[s.chickenCount++];
+                    C.x = GetNum(c, "x", ClipProp(c, 0x4c, 0)); C.y = GetNum(c, "y", ClipProp(c, 0x4d, 0)); C.active = true;
+                }
+            }
             s.autoRun = GetBool(r.root, "AutoRun");
         }
     } else if (k < kStepHud1) {
@@ -656,7 +865,7 @@ static void CoreStep(const Roots& r, GameSnapshot& s, int k) {
         if (s.players[n - 1].present) ++g_job.anyPlayer;
         if (n == 4) s.inLevel = g_job.anyPlayer > 0;
     } else if (k < kStepLobbyPlayer) {
-        if (!s.inLevel) return;
+        // v0.7.1: huds are also read outside levels (world map Insane node, arena select menu need hudN.active/port)
         SecTimer st(kSecLobby);
         int n = k - kStepHud1 + 1;
         BYTE* h = GetObj(r.root, Indexed("hud", n));
@@ -668,6 +877,7 @@ static void CoreStep(const Roots& r, GameSnapshot& s, int k) {
         if (s.players[n - 1].present && s.players[n - 1].port <= 0 && H.port > 0) { s.players[n - 1].port = H.port; s.portsFromHud = true; }
         H.hasPlayer = GetObj(h, "player_pt") != nullptr;
         H.frame = (int)ClipProp(h, 0x50 /* _currentframe */, 0);
+        H.active = GetBool(h, "active");
         BYTE* prof = GetObj(h, "profile");
         H.profile = prof ? (int)ClipProp(prof, 0x50, 0) : 0;
         if (n == 4 && r.game2) {            // shop counters (only in shop levels)
@@ -680,6 +890,19 @@ static void CoreStep(const Roots& r, GameSnapshot& s, int k) {
                 S.w = ClipProp(st, 0x54 /* _width */, 0);
                 S.item = (int)GetNum(st, "item"); S.gold = (int)GetNum(st, "gold"); S.mode = (int)GetNum(st, "mode");
                 S.locked = (int)GetNum(st, "locked"); S.num = i;
+            }
+        }
+        if (n == 4 && r.game2) {            // v0.7.0 horn spots
+            if (BYTE* mud = GetObj(r.game2, "mud")) {
+                s.mudKnown = true;
+                s.mudX = ClipProp(mud, 0x4c, GetNum(mud, "x", 0)); s.mudY = ClipProp(mud, 0x4d, GetNum(mud, "y", 0));
+                s.mudW = ClipProp(mud, 0x54, 0); s.mudH = ClipProp(mud, 0x55, 0);
+            }
+            { AsVal hf; if (Get(r.game2, "hawksterfound", hf) && hf.type != kTUndef) s.hawksterFound = Truthy(hf) ? 1 : 0; }
+            if (BYTE* bd = GetObj(r.game2, "bossdoor1")) {
+                s.bossDoorKnown = true;
+                s.bossDoorClosed = GetBool(bd, "closed");
+                s.bossDoorX = GetNum(bd, "x", ClipProp(bd, 0x4c, 0)); s.bossDoorY = GetNum(bd, "y", ClipProp(bd, 0x4d, 0));
             }
         }
     } else if (k == kStepLobbyPlayer) {
@@ -696,7 +919,7 @@ static void CoreStep(const Roots& r, GameSnapshot& s, int k) {
             BYTE* lp = g_job.lp;
             WORD cnt = 0; BYTE* el = nullptr; DWORD e0[4] = {};
             if (lp) { Rd(lp + 0x24, cnt); Rd(lp + 0x20, el); if (el) Rd(el, e0); }
-            Log("state: character select found; lobby_player on %s: obj %p type 0x%lx count %u elem0 {obj %08lx type 0x%lx pay %08lx}",
+            LogDiag("state: character select found; lobby_player on %s: obj %p type 0x%lx count %u elem0 {obj %08lx type 0x%lx pay %08lx}",
                 lpWhere, lp, lp ? (unsigned long)ObjType(lp) : 0UL, (unsigned)cnt, (unsigned long)e0[0], (unsigned long)e0[1],
                 (unsigned long)e0[3]);
         }
@@ -765,6 +988,14 @@ static bool JobStep(BYTE* ctx) {
     bool rok = ResolveRoots(ctx, r);
     double rms = QpcMs(Qpc() - rt0); if (rms > g_rootsMax) g_rootsMax = rms;
     if (!rok) { g_job.phase = kJobIdle; return false; }
+    if (!r.loader) {   // v0.7.0 Back Off Barbarian movie: publish the board and stop
+        g_bobPre.tick = g_job.s.tick;
+        EnterCriticalSection(&g_snapLock);
+        g_snap = g_bobPre; g_haveSnap = true;
+        LeaveCriticalSection(&g_snapLock);
+        g_job.phase = kJobIdle;
+        return true;
+    }
     if (r.root != g_lastRoot) { g_lastRoot = r.root; Log("state: game movie found: context %p root %p loader %p names %p", ctx, r.root, r.loader, g_namesTable); }
     GameSnapshot& s = g_job.s;
     while (g_job.phase != kJobIdle && !OverBudget()) {
@@ -818,6 +1049,7 @@ static bool JobStep(BYTE* ctx) {
             s.objectIndex = g_job.total; g_job.dumpN = 0; s.catapultCount = 0;
             g_job.fnBarrel = RootFn(r.root, "f_HitBarrel"); g_job.fnRoundTable = RootFn(r.root, "f_HitRoundTable");
             g_job.fnChair = RootFn(r.root, "f_HitRoundTableChair"); g_job.fnDummy = RootFn(r.root, "f_HitDummy");
+            g_job.fnGenerator = RootFn(r.root, "f_HitGenerator");   // v0.7.0
             g_job.fnGeneral = RootFn(r.root, "f_HitGeneral"); g_job.fnTombstone = RootFn(r.root, "f_HitTombstone");
             g_job.bossChest = r.game2 ? GetObj(r.game2, "bosschest") : nullptr;
             g_job.chestSeen = false;
@@ -862,12 +1094,13 @@ static bool JobStep(BYTE* ctx) {
                              && (SameFn(o, "punch_function", g_job.fnGeneral) || SameFn(o, "punch_function", g_job.fnTombstone)
                                  || (!g_job.fnGeneral && !g_job.fnTombstone && !g_job.fnBarrel))) kind = 7;
                     else if (hp > 0 && hp <= 4 && !g_job.fnBarrel && hmax <= 0) kind = 1;   // fallback: no function ids (barrel/table/chair/tree/hay cart)
+                    else if (hp > 0 && g_job.fnGenerator && SameFn(o, "punch_function", g_job.fnGenerator)) kind = 8;   // v0.7.0 purple crystal (f_SetGenerator)
                 }
                 float ox = GetNum(o, "x"), oy = GetNum(o, "y");
                 if (g_job.dumpN < 24)
                     snprintf(g_job.dump[g_job.dumpN++], sizeof(g_job.dump[0]), "object%d at (%d,%d) punch %d active %d health %d n_health %d/%d -> %s",
                              g_job.next, (int)ox, (int)oy, punch, active, (int)hp, (int)nh, (int)nhMax,
-                             kind == 1 ? "prop (bots break it)" : kind == 3 ? "gate (bots break it)" : kind == 4 ? "dummy" : kind == 5 ? "BOSS CHEST (bots break it)" : kind == 6 ? "small chest (bots break it)" : kind == 7 ? "statue (bots break it)" : "ignored");
+                             kind == 1 ? "prop (bots break it)" : kind == 3 ? "gate (bots break it)" : kind == 4 ? "dummy" : kind == 5 ? "BOSS CHEST (bots break it)" : kind == 6 ? "small chest (bots break it)" : kind == 7 ? "statue (bots break it)" : kind == 8 ? "purple crystal (bots break it)" : "ignored");
                 if (!kind) continue;
                 if (kind == 5) g_job.chestSeen = true;
                 GsThing& t = s.breakables[s.breakableCount++];
@@ -922,6 +1155,7 @@ static bool JobStep(BYTE* ctx) {
                 t.x = GetNum(o, "x"); t.y = GetNum(o, "y");
                 t.kind = (int)GetNum(o, "item_type");
                 t.weaponType = (int)GetNum(o, "weapon_type");
+                t.gem = (int)GetNum(o, "gem_type");
                 t.onScreen = OnScreen(s, t.x);
             }
             g_job.phase = kJobRack; g_job.next = 2;
@@ -1004,7 +1238,7 @@ static bool JobStep(BYTE* ctx) {
                         bool done = false;
                         s_pr = FindChildWithProp(r.game2, id, &s_cur, 400, &done);
                         if (done) s_scanDone = true;
-                        if (s_pr) Log("state: princess found (kiss clip) at (%d,%d)", (int)GetNum(s_pr, "x", ClipProp(s_pr, 0x4c, 0)), (int)GetNum(s_pr, "y", ClipProp(s_pr, 0x4d, 0)));
+                        if (s_pr) LogDiag("state: princess found (kiss clip) at (%d,%d)", (int)GetNum(s_pr, "x", ClipProp(s_pr, 0x4c, 0)), (int)GetNum(s_pr, "y", ClipProp(s_pr, 0x4d, 0)));
                     }
                     if (s_pr) { s.princessKnown = true; s.princessX = GetNum(s_pr, "x", ClipProp(s_pr, 0x4c, 0)); s.princessY = GetNum(s_pr, "y", ClipProp(s_pr, 0x4d, 0)); }
                 }
@@ -1079,7 +1313,8 @@ static bool JobStep(BYTE* ctx) {
                     }
                     BYTE* ow = GetObj(fx, "owner");
                     if (!poison) {
-                        if (!ow || GetBool(ow, "human") || GetBool(ow, "npc")) { s_pt[i] = 0; continue; }
+                        bool arenaArrow = s.arenaBattle && ow;   // v0.7.2: in an arena every arrow is a player's
+                        if (!ow || ((GetBool(ow, "human") || GetBool(ow, "npc")) && !arenaArrow)) { s_pt[i] = 0; continue; }
                         if (GetBool(fx, "unblockable") || GetBool(fx, "splashattack")) { s_pt[i] = 0; continue; }
                     }
                     float x = GetNum(fx, "x", ClipProp(fx, 0x4c, 0)), y = GetNum(fx, "y", ClipProp(fx, 0x4d, 0));
@@ -1094,7 +1329,7 @@ static bool JobStep(BYTE* ctx) {
                     }
                     if (vx == 0 || !on || s.projCount >= kGsMaxProjs) continue;
                     auto& P = s.projs[s.projCount++];
-                    P.x = x; P.y = y; P.vx = vx; P.w = GetNum(fx, "w", 10); P.type = i; P.poison = poison;
+                    P.x = x; P.y = y; P.vx = vx; P.w = GetNum(fx, "w", 10); P.type = i; P.poison = poison; P.owner = (s.arenaBattle && ow) ? (int)GetNum(ow, "player_num", 0) : 0;
                     if (poison) ++s.poisonCount;
                 }
                 g_job.next = 3000;
@@ -1151,7 +1386,7 @@ static bool JobStep(BYTE* ctx) {
                 static int s_miss = 0;
                 if (!s.catapultCount) {
                     if (++s_miss == 1 || s_miss == 40)
-                        Log("state: level 28: no catapults found (object_index %d); catapult1 %s catapult2 %s",
+                        LogDiag("state: level 28: no catapults found (object_index %d); catapult1 %s catapult2 %s",
                             s.objectIndex, GetObj(r.game2, "catapult1") ? "yes" : "missing",
                             GetObj(r.game2, "catapult2") ? "yes" : "missing");
                 } else s_miss = 0;
@@ -1193,7 +1428,7 @@ static bool JobStep(BYTE* ctx) {
                 static int s_digLog = -1;
                 if (s.digCount != s_digLog && (s.digCount || s.shovelItemCount)) {
                     s_digLog = s.digCount;
-                    Log("state: %d dig spot%s, %d shovel pickup%s", s.digCount, s.digCount == 1 ? "" : "s",
+                    LogDiag("state: %d dig spot%s, %d shovel pickup%s", s.digCount, s.digCount == 1 ? "" : "s",
                         s.shovelItemCount, s.shovelItemCount == 1 ? "" : "s");
                 }
             }
@@ -1246,7 +1481,7 @@ static bool JobStep(BYTE* ctx) {
                 if (s.paradeTroll != s_pt || s.paradeCharge != s_pc || s.paradeBeam != s_pbm || s.paradeLaser != s_pf || s.bombLandCount != s_pb) {
                     s_pt = s.paradeTroll; s_pc = s.paradeCharge; s_pbm = s.paradeBeam; s_pf = s.paradeLaser; s_pb = s.bombLandCount;
                     if (s.paradeTroll || s.paradeCharge || s.paradeBeam || s.bombLandCount)
-                        Log("state: parade%s troll%s hp %d/%d at (%d,%d) laser frame %d%s%s%s",
+                        LogDiag("state: parade%s troll%s hp %d/%d at (%d,%d) laser frame %d%s%s%s",
                             s.paradeDeck ? "" : " (no deck clips)",
                             s.paradeTroll ? "" : " not out",
                             (int)s.paradeTrollHp, (int)s.paradeTrollHpMax,
@@ -1258,7 +1493,7 @@ static bool JobStep(BYTE* ctx) {
             if (!s.parade && s.bossFight && r.game2) {
                 ScanLandings(r, s);
                 static int s_bl = -1;
-                if (s.bombLandCount != s_bl) { s_bl = s.bombLandCount; if (s_bl) Log("state: boss fight: %d landing marker%s (first at %d,%d)", s_bl, s_bl == 1 ? "" : "s", (int)s.bombLands[0].x, (int)s.bombLands[0].y); }
+                if (s.bombLandCount != s_bl) { s_bl = s.bombLandCount; if (s_bl) LogDiag("state: boss fight: %d landing marker%s (first at %d,%d)", s_bl, s_bl == 1 ? "" : "s", (int)s.bombLands[0].x, (int)s.bombLands[0].y); }
             }
             // Lava geysers: no registry. Budgeted walk of p_game children for geyser=true (LEVEL30/47).
             s.geyserCount = 0;
@@ -1280,7 +1515,7 @@ static bool JobStep(BYTE* ctx) {
                         c = nx;
                     }
                     s_gCur = c;
-                    if (!c && !s_gDone) { s_gDone = true; if (s_gN) Log("state: found %d geyser clips", s_gN); }
+                    if (!c && !s_gDone) { s_gDone = true; if (s_gN) LogDiag("state: found %d geyser clips", s_gN); }
                 }
                 int eruptingN = 0;
                 for (int i = 0; i < s_gN && s.geyserCount < 24; ++i) {
@@ -1304,7 +1539,7 @@ static bool JobStep(BYTE* ctx) {
                 }
                 if (eruptingN != s_gLog) {
                     s_gLog = eruptingN;
-                    if (eruptingN) Log("state: %d lava geyser%s erupting (%d clips)", eruptingN, eruptingN == 1 ? "" : "s", s.geyserCount);
+                    if (eruptingN) LogDiag("state: %d lava geyser%s erupting (%d clips)", eruptingN, eruptingN == 1 ? "" : "s", s.geyserCount);
                 }
             }
             // LEVEL58 (and any room that places them): p_game.spike1..6 crushers.
@@ -1331,7 +1566,7 @@ static bool JobStep(BYTE* ctx) {
                     static int s_spLog = -1;
                     if (s.spikeCount != s_spLog) {
                         s_spLog = s.spikeCount;
-                        Log("state: %d spike crushers, walkway y %d, acid x %d..%d", s.spikeCount, (int)s.walkY, (int)s.acidX0, (int)s.acidX1);
+                        LogDiag("state: %d spike crushers, walkway y %d, acid x %d..%d", s.spikeCount, (int)s.walkY, (int)s.acidX0, (int)s.acidX1);
                     }
                 }
             }
@@ -1345,7 +1580,7 @@ static bool JobStep(BYTE* ctx) {
             WORD len = 0; if (arr && ObjType(arr) == kTArray) Rd(arr + 0x24, len); else arr = nullptr;
             if (!arr) { s.segCount = 0; g_job.phase = kJobPublish; break; }
             if (arr != s_arr || len != s_len) { s_arr = arr; s_len = len; s_n = 0; s_done = false; s_next = 0;
-                if (len) Log("state: reading the level's floor plan (%d BSP numbers) for tables", (int)len); }
+                if (len) LogDiag("state: reading the level's floor plan (%d BSP numbers) for tables", (int)len); }
             int sz = (int)GetNum(r.root, "n_bspstructsize", 8); if (sz < 6 || sz > 16) sz = 8;
             while (!s_done) {
                 if (OverBudget()) { s.segCount = s_n; memcpy(s.segs, s_segs, sizeof(GsSeg) * s_n); return true; }
@@ -1353,7 +1588,7 @@ static bool JobStep(BYTE* ctx) {
                 if (i + 5 >= (int)len || s_n >= kGsMaxSegs) {
                     s_done = true;
                     int tops = 0; for (int k = 0; k < s_n; ++k) tops += s_segs[k].type == 1000;
-                    if (len) Log("state: floor plan: %d table segments (%d tops)", s_n, tops);
+                    if (len) LogDiag("state: floor plan: %d table segments (%d tops)", s_n, tops);
                     break;
                 }
                 s_next = i + sz;
@@ -1391,6 +1626,7 @@ static bool JobStep(BYTE* ctx) {
                 if (BYTE* hl = GetObj(s_clip, "highlight")) { float v = ClipProp(hl, 0x53 /* _visible */, -1); S.highlightVisible = v < 0 ? -1 : (v != 0); }
                 S.active = ok && !S.ready && S.port >= 1 && S.port <= 4;
             }
+            if (!s.inLobby) { ReadWorldMap(r, s); ReadArenaMenu(r, s); }   // v0.7.0
             g_job.phase = kJobPublish;
             break;
         }
@@ -1416,15 +1652,22 @@ static bool JobStep(BYTE* ctx) {
             }
             g_job.phase = kJobIdle;
             static bool s_wasInLevel = false;
-            if (s.inLevel && !s_wasInLevel) { Log("state: entered a level (players' ports %s)", s.portsFromHud ? "from hudN.port" : "from player clips"); LogSnapshot(s); }
+            if (s.inLevel && !s_wasInLevel) { Log("state: entered level %d (players' ports %s)", s.level, s.portsFromHud ? "from hudN.port" : "from player clips"); LogSnapshot(s); }
+            {   static bool s_wasBoss = false;
+                if (s.inLevel) {
+                    if (s.bossFight && !s_wasBoss) Log("state: boss fight started (level %d)", s.level);
+                    else if (!s.bossFight && s_wasBoss) Log("state: boss fight ended (level %d)", s.level);
+                    s_wasBoss = s.bossFight;
+                } else if (s_wasBoss) { Log("state: boss fight ended (left the level)"); s_wasBoss = false; }
+            }
             {   // every room entry: objects (props/gates/dummies) and the real screen edges
                 static int s_dumpSeq = -1;
                 if (s.inLevel && s.entrySeq != s_dumpSeq) {
                     s_dumpSeq = s.entrySeq;
-                    Log("state: room objects: object_index %d, %d listed%s", s.objectIndex, g_job.dumpN, g_job.fnBarrel ? "" : " (function ids not found: kind by health)");
-                    for (int i = 0; i < g_job.dumpN; ++i) Log("state:   %s", g_job.dump[i]);
-                    if (s.edgesKnown) Log("state: screen edges for players %d..%d (view %d..%d)", (int)s.edgeL, (int)s.edgeR, (int)-s.gameX, (int)(-s.gameX + s.screenW));
-                    else Log("state: screen edges unknown (main.left/right missing); using the view minus 50 px");
+                    LogDiag("state: room objects: object_index %d, %d listed%s", s.objectIndex, g_job.dumpN, g_job.fnBarrel ? "" : " (function ids not found: kind by health)");
+                    for (int i = 0; i < g_job.dumpN; ++i) LogDiag("state:   %s", g_job.dump[i]);
+                    if (s.edgesKnown) LogDiag("state: screen edges for players %d..%d (view %d..%d)", (int)s.edgeL, (int)s.edgeR, (int)-s.gameX, (int)(-s.gameX + s.screenW));
+                    else LogDiag("state: screen edges unknown (main.left/right missing); using the view minus 50 px");
                 }
             }
             {   // stat screen and princess brawl transitions
@@ -1447,67 +1690,67 @@ static bool JobStep(BYTE* ctx) {
                     if (s.mountCount || !room) { char b[400]; int n = 0;
                         for (int i = 0; i < s.mountCount && n < 360; ++i) n += snprintf(b + n, sizeof(b) - n, " [type %d at (%d,%d) h %d%s%s]", s.mounts[i].type, (int)s.mounts[i].x, (int)s.mounts[i].y,
                                                                    (int)s.mounts[i].h, s.mounts[i].ridden ? (s.mounts[i].enemyRider ? " ridden by an enemy" : " ridden") : " free", s.mounts[i].onScreen ? " on screen" : "");
-                        b[n] = 0; Log("state: mounts %d:%s", s.mountCount, b); }
+                        b[n] = 0; LogDiag("state: mounts %d:%s", s.mountCount, b); }
                 }
                 if (room || s.animalCount != s_na) {
                     s_na = s.animalCount;
                     if (s.animalCount || !room) { char b[400]; int n = 0;
                         for (int i = 0; i < s.animalCount && n < 360; ++i) n += snprintf(b + n, sizeof(b) - n, " [type %d at (%d,%d)%s%s]", s.animals[i].type, (int)s.animals[i].x, (int)s.animals[i].y,
                                                                     s.animals[i].unlock ? " new" : "", s.animals[i].onScreen ? " on screen" : "");
-                        b[n] = 0; Log("state: free animal orbs %d:%s", s.animalCount, b); }
+                        b[n] = 0; LogDiag("state: free animal orbs %d:%s", s.animalCount, b); }
                 }
                 for (int i = 0; i < 4; ++i) { const GsPlayer& p = s.players[i]; if (!p.present) continue;
-                    if (p.horsePtr != s_ride[i]) { s_ride[i] = p.horsePtr; Log("state: P%d %s", p.num, p.horsePtr ? "is riding" : "is on foot");
-                        if (p.horsePtr) Log("state:   mount type %d height %d (body_y %d)", p.horseType, (int)p.horseH, (int)p.bodyY); }
-                    if (p.hasPet != s_pet[i]) { s_pet[i] = p.hasPet; Log("state: P%d %s an animal orb (unlocks %s 0x%08x)", p.num, p.hasPet ? "has" : "lost", p.animalUnlocksKnown ? "read" : "unknown", p.animalUnlocks); }
-                    if (p.dashing != s_dash[i] && p.dashing) Log("state: P%d sprinting (dashing)", p.num);
+                    if (p.horsePtr != s_ride[i]) { s_ride[i] = p.horsePtr; LogDiag("state: P%d %s", p.num, p.horsePtr ? "is riding" : "is on foot");
+                        if (p.horsePtr) LogDiag("state:   mount type %d height %d (body_y %d)", p.horseType, (int)p.horseH, (int)p.bodyY); }
+                    if (p.hasPet != s_pet[i]) { s_pet[i] = p.hasPet; LogDiag("state: P%d %s an animal orb (unlocks %s 0x%08x)", p.num, p.hasPet ? "has" : "lost", p.animalUnlocksKnown ? "read" : "unknown", p.animalUnlocks); }
+                    if (p.dashing != s_dash[i] && p.dashing) LogDiag("state: P%d sprinting (dashing)", p.num);
                     s_dash[i] = p.dashing; }
                 { static bool s_bat[4] = {}; for (int i = 0; i < 4; ++i) { const GsPlayer& p = s.players[i]; if (!p.present) continue;
-                    if (p.batHead != s_bat[i]) { s_bat[i] = p.batHead; Log("state: P%d %s (player clip frame %d)", p.num, p.batHead ? "is caught by a bat (bathead)" : "is free of the bat", p.clipFrame); } } }
+                    if (p.batHead != s_bat[i]) { s_bat[i] = p.batHead; LogDiag("state: P%d %s (player clip frame %d)", p.num, p.batHead ? "is caught by a bat (bathead)" : "is free of the bat", p.clipFrame); } } }
                 { static bool s_blob[4] = {}; for (int i = 0; i < 4; ++i) { const GsPlayer& p = s.players[i]; if (!p.present) continue;
-                    if (p.blobbed != s_blob[i]) { s_blob[i] = p.blobbed; Log("state: P%d %s (player clip frame %d)", p.num, p.blobbed ? "is engulfed by a slime (blobbed)" : "is free of the slime", p.clipFrame); } } }
+                    if (p.blobbed != s_blob[i]) { s_blob[i] = p.blobbed; LogDiag("state: P%d %s (player clip frame %d)", p.num, p.blobbed ? "is engulfed by a slime (blobbed)" : "is free of the slime", p.clipFrame); } } }
                 { static bool s_ant[4] = {}; for (int i = 0; i < 4; ++i) { const GsPlayer& p = s.players[i]; if (!p.present) continue;
-                    if (p.antlion != s_ant[i]) { s_ant[i] = p.antlion; Log("state: P%d %s (player clip frame %d, captor %s at %d,%d)", p.num, p.antlion ? "is grabbed by a sand worm (antlion)" : "is free of the sand worm", p.clipFrame, p.captor ? "set" : "cleared", (int)p.captorX, (int)p.captorY); } } }
+                    if (p.antlion != s_ant[i]) { s_ant[i] = p.antlion; LogDiag("state: P%d %s (player clip frame %d, captor %s at %d,%d)", p.num, p.antlion ? "is grabbed by a sand worm (antlion)" : "is free of the sand worm", p.clipFrame, p.captor ? "set" : "cleared", (int)p.captorX, (int)p.captorY); } } }
                 { static bool s_oc[4] = {}, s_cu[4] = {}; for (int i = 0; i < 4; ++i) { const GsPlayer& p = s.players[i]; if (!p.present) continue;
-                    if (p.onCatapult != s_oc[i]) { s_oc[i] = p.onCatapult; Log("state: P%d %s", p.num, p.onCatapult ? "is on the catapult (press a button to fire)" : "left the catapult"); }
-                    if (p.catapulted != s_cu[i]) { s_cu[i] = p.catapulted; if (p.catapulted) Log("state: P%d has been launched over the wall", p.num); } } }
+                    if (p.onCatapult != s_oc[i]) { s_oc[i] = p.onCatapult; LogDiag("state: P%d %s", p.num, p.onCatapult ? "is on the catapult (press a button to fire)" : "left the catapult"); }
+                    if (p.catapulted != s_cu[i]) { s_cu[i] = p.catapulted; if (p.catapulted) LogDiag("state: P%d has been launched over the wall", p.num); } } }
                 { static int s_cr = -1, s_cf = -1, s_n = -1; int cr = 0, cf = 0;
                     for (int i = 0; i < s.catapultCount; ++i) { cr += s.catapults[i].ready; cf += s.catapults[i].frame; }
                     if (s.catapultCount && (cr != s_cr || cf != s_cf || s.catapultCount != s_n)) {
-                        Log("state: catapults %d, %d ready - first at (%d,%d) frame %d%s%s", s.catapultCount, cr,
+                        LogDiag("state: catapults %d, %d ready - first at (%d,%d) frame %d%s%s", s.catapultCount, cr,
                             (int)s.catapults[0].x, (int)s.catapults[0].y, s.catapults[0].frame,
                             s.catapults[0].npc ? " npc" : "", s.catapults[0].ready ? " wait" : "");
-                        if (s.catapultCount > 1) Log("state:   catapult2 at (%d,%d) frame %d%s%s", (int)s.catapults[1].x, (int)s.catapults[1].y,
+                        if (s.catapultCount > 1) LogDiag("state:   catapult2 at (%d,%d) frame %d%s%s", (int)s.catapults[1].x, (int)s.catapults[1].y,
                             s.catapults[1].frame, s.catapults[1].npc ? " npc" : "", s.catapults[1].ready ? " wait" : ""); }
                     s_cr = cr; s_cf = cf; s_n = s.catapultCount; }
                 { static int s_ro = 0; if (s.ripoffCount != s_ro) { s_ro = s.ripoffCount;
-                    if (s.ripoffCount) Log("state: ripoff door at (%d,%d) box %dx%d (only a beefy player can break it)", (int)s.ripoffs[0].x, (int)s.ripoffs[0].y, (int)s.ripoffs[0].w, (int)s.ripoffs[0].h); } }
+                    if (s.ripoffCount) LogDiag("state: ripoff door at (%d,%d) box %dx%d (only a beefy player can break it)", (int)s.ripoffs[0].x, (int)s.ripoffs[0].y, (int)s.ripoffs[0].w, (int)s.ripoffs[0].h); } }
                 { static int s_np = 0; static DWORD s_npAt = 0;
                     if ((s.projCount > 0) != (s_np > 0) && s.tick - s_npAt > 3000) { s_npAt = s.tick;
-                        if (s.projCount) Log("state: enemy projectile in flight: fx%d at (%d,%d) %d px/s (%d in flight)", s.projs[0].type, (int)s.projs[0].x, (int)s.projs[0].y, (int)s.projs[0].vx, s.projCount); }
+                        if (s.projCount) LogDiag("state: enemy projectile in flight: fx%d at (%d,%d) %d px/s (%d in flight)", s.projs[0].type, (int)s.projs[0].x, (int)s.projs[0].y, (int)s.projs[0].vx, s.projCount); }
                     s_np = s.projCount; }
                 if (s.catKnown) { static int s_m = -99, s_st = -1; static bool s_h = false;
                     if (s.catMode != s_m || (s.catStun > 0) != (s_st > 0) || s.hairOn != s_h) { s_m = s.catMode; s_st = s.catStun; s_h = s.hairOn;
-                        Log("state: catfish mode %d stun %d busy %d hp %d/%d at (%d,%d) lane %d; boat (%d,%d)%s", s.catMode, s.catStun, (int)s.catBusy, (int)s.catHp, (int)s.catHpMax,
+                        LogDiag("state: catfish mode %d stun %d busy %d hp %d/%d at (%d,%d) lane %d; boat (%d,%d)%s", s.catMode, s.catStun, (int)s.catBusy, (int)s.catHp, (int)s.catHpMax,
                             (int)s.catX, (int)s.catY, (int)s.catDefY, (int)s.boatX, (int)s.boatY, s.hairOn ? " HAIRBALL" : ""); } }
                 if (s.river) { static int s_rf = -1, s_rk = -1; static DWORD s_rAt = 0;
                     if (s.raftCount != s_rf || s.rockCount != s_rk || s.tick - s_rAt > 10000) { s_rf = s.raftCount; s_rk = s.rockCount; s_rAt = s.tick;
                         char b[300]; int n = 0;
                         for (int i = 0; i < s.raftCount && n < 260; ++i) n += snprintf(b + n, sizeof(b) - n, " raft(%d,%d)%s", (int)s.rafts[i].x, (int)s.rafts[i].y, s.rafts[i].ridden ? "*" : "");
                         for (int i = 0; i < s.rockCount && n < 260; ++i) n += snprintf(b + n, sizeof(b) - n, " rock(%d,%d v%d)", (int)s.rocks[i].x, (int)s.rocks[i].y, (int)s.rocks[i].vx);
-                        b[n] = 0; Log("state: river: %d rafts, %d rocks:%s", s.raftCount, s.rockCount, b); } }
-                if (s.autoRun != s_auto) { s_auto = s.autoRun; Log("state: AutoRun %s (level %d)%s", s_auto ? "ON: forced ride, A = deer jump" : "off", s.level, s.monsterKnown ? " troll found" : ""); }
+                        b[n] = 0; LogDiag("state: river: %d rafts, %d rocks:%s", s.raftCount, s.rockCount, b); } }
+                if (s.autoRun != s_auto) { s_auto = s.autoRun; LogDiag("state: AutoRun %s (level %d)%s", s_auto ? "ON: forced ride, A = deer jump" : "off", s.level, s.monsterKnown ? " troll found" : ""); }
                 int lp = (s.logs[0].present ? 1 : 0) | (s.logs[1].present ? 2 : 0) | (s.logs[2].present ? 4 : 0);
                 if (lp && (lp != s_logPresent || s.tick - s_logAt > 4000)) { s_logPresent = lp; s_logAt = s.tick;
                     for (int i = 0; i < 3; ++i) { const GsLog& L = s.logs[i]; if (!L.present) continue;
-                        Log("state: log%d at (%d,%d) frame %d hitzone %s (%d,%d %dx%d)%s troll x %d", i + 1, (int)L.x, (int)L.y, L.frame, L.hz ? "yes" : "no", (int)L.hzX, (int)L.hzY, (int)L.hzW, (int)L.hzH,
+                        LogDiag("state: log%d at (%d,%d) frame %d hitzone %s (%d,%d %dx%d)%s troll x %d", i + 1, (int)L.x, (int)L.y, L.frame, L.hz ? "yes" : "no", (int)L.hzX, (int)L.hzY, (int)L.hzW, (int)L.hzH,
                             L.gap ? " has a depth gap (top/bottom)" : "", (int)s.monsterX); } }
             }
             static bool s_rackLogged = false;
             if (s.rack.present && !s_rackLogged) {
                 s_rackLogged = true;
                 int unl = 0; for (int i = 0; i < s.rack.n; ++i) unl += !s.rack.items[i].locked;
-                Log("state: blacksmith weapon wall: %d weapons (%d unlocked), counter at (%d,%d)", s.rack.n, unl, (int)s.rack.counterX, (int)s.rack.counterY);
+                LogDiag("state: blacksmith weapon wall: %d weapons (%d unlocked), counter at (%d,%d)", s.rack.n, unl, (int)s.rack.counterX, (int)s.rack.counterY);
             } else if (!s.rack.present && s.inLevel) s_rackLogged = false;
             s_wasInLevel = s.inLevel;
             if (g_BotConfig.diagnostics && s.tick - g_lastLogAt >= 3000 && (s.inLevel || s.inLobby)) {
@@ -1602,7 +1845,7 @@ static int CtxHasLoader(CtxInfo& ci) {   // 1 game movie, 0 not, -1 unreadable (
             BYTE* arr = (BYTE*)(uintptr_t)hdr[1];
             for (DWORD k = 0; k < hdr[0]; ++k) {
                 const char* n = nameOf(*(WORD*)(arr + k * 8));
-                if (!strcmp(n, "loader")) found = true;
+                if (!strcmp(n, "loader") || !strcmp(n, "o_game")) found = true;
                 if (k < 10 && po < 180) po += _snprintf(props + po, sizeof(props) - po, "%s%s", k ? "," : "", n);
             }
         }
@@ -1612,7 +1855,7 @@ static int CtxHasLoader(CtxInfo& ci) {   // 1 game movie, 0 not, -1 unreadable (
                 WORD n = 0;
                 if (!Rd(c + 0xb2, n)) break;
                 const char* nm = nameOf(n);
-                if (!strcmp(nm, "loader")) found = true;
+                if (!strcmp(nm, "loader") || !strcmp(nm, "o_game")) found = true;
                 if (k < 10 && ko < 180) ko += _snprintf(kids + ko, sizeof(kids) - ko, "%s%s", k ? "," : "", nm);
                 if (!Rd(c + 0xbc, c)) break;
             }
@@ -1621,7 +1864,7 @@ static int CtxHasLoader(CtxInfo& ci) {   // 1 game movie, 0 not, -1 unreadable (
     if (!ci.logged) {
         ci.logged = true;
         props[sizeof(props) - 1] = kids[sizeof(kids) - 1] = 0;
-        Log("state: candidate context %p: names %p (%lu) root %p type 0x%lx | root props [%s] | children [%s] | loader %s",
+        LogDiag("state: candidate context %p: names %p (%lu) root %p type 0x%lx | root props [%s] | children [%s] | loader %s",
             ctx, okT ? T : nullptr, (unsigned long)(okT ? count : 0), okR ? root : nullptr, (unsigned long)rtype, props, kids, found ? "YES" : "no");
     }
     if (found) return 1;
@@ -1694,15 +1937,67 @@ static bool MapGet(BYTE* map, WORD key, int& v) {
     return false;
 }
 static volatile LONG g_pauseOwner = -1;
+static volatile LONG g_uiLobbyRaw = -1, g_uiMapRaw = -1, g_uiMenuRaw = -1;
+static volatile LONG g_uiExitRaw = -1;   // v0.7.2c g_bExitGame
+int GameUiLobbyFlag() { return (int)g_uiLobbyRaw; }
+int GameUiExitFlag() { return (int)g_uiExitRaw; }   // v0.7.2c native g_bExitGame (key 0x113): set when the game quits to the title menu
+int GameUiMapFlag() { return (int)g_uiMapRaw; }     // native g_bMap: 1 on the world map (MAP/MAP_NEW) and in character select
+int GameUiMenuFlag() { return (int)g_uiMenuRaw; }   // native g_bMenu: 1 in the arena menu, quit/end screens
+void GameStateTestSetLobbyFlag(int v) { InterlockedExchange(&g_uiLobbyRaw, v); }
+void GameStateTestSetMapFlags(int map, int menu) { InterlockedExchange(&g_uiMapRaw, map); InterlockedExchange(&g_uiMenuRaw, menu); }
 static void* g_testMgr = nullptr;
 void GameStateTestSetMgr(void* mgr) { g_testMgr = mgr; }
 int GameUiPauseOwnerPad() { return (int)g_pauseOwner; }
+// v0.7.1 primary user pad. GameManager (*(image+0x391284)) +0x114/+0x118 = the "primary" game pad that owns the
+// native menus (title menu etc.). A mouse message (0x4c4b50: WM_MOUSEMOVE/LBUTTONDOWN/UP) sets it to pad 3 (the
+// keyboard/mouse pad), and 0x4f44e0 keeps it as long as that pad is connected with a gamepad driver (type 2). In the
+// vanilla game pad 3 is the keyboard alone, so it falls back to the first real controller; with the P4 bot's
+// virtual pad on pad 3 it stays there, and the human's controller is ignored in the menus (keyboard still works,
+// because the keyboard feeds pad 3). Rule: the primary pad must never be a bot pad while a human controller is connected.
+int PrimaryPadFix(int cur, const bool connected[4], const bool isBot[4]) {
+    if (cur < 0 || cur > 3 || !isBot[cur]) return -1;
+    for (int i = 0; i < 4; ++i) if (connected[i] && !isBot[i]) return i;
+    return -1;
+}
+static void* g_testMgrPrimary = nullptr;
+void GameStateTestSetPrimaryMgr(void* mgr) { g_testMgrPrimary = mgr; }
+void GuardPrimaryPad() {
+    BYTE* mgr = (BYTE*)g_testMgrPrimary;
+    if (!mgr && (g_testApp || g_testMgr)) return;   // tests with a fake app: never touch the test exe's memory
+    if (!mgr) { BYTE* base = (BYTE*)GetModuleHandleA(nullptr); if (!Rd(base + 0x391284, mgr)) return; }
+    if (!mgr) return;
+    int cur = -1, cur2 = -1;
+    if (!Rd(mgr + 0x114, cur) || !Rd(mgr + 0x118, cur2)) return;
+    if (cur < 0 || cur > 4 || cur2 < 0 || cur2 > 4) return;   // not the GameManager we know
+    bool conn[4] = {}, bot[4] = {};
+    bool anyBot = false;
+    for (int i = 0; i < 4; ++i) { unsigned short b; unsigned char st; bool kb; GamePadSampled(i, b, st, conn[i], bot[i], kb); anyBot |= bot[i]; }
+    if (!anyBot) return;
+    int fix = PrimaryPadFix(cur, conn, bot);
+    int fix2 = PrimaryPadFix(cur2, conn, bot);
+    if (fix < 0 && fix2 < 0) return;
+    int to = fix >= 0 ? fix : fix2;
+    cb_safecopy(mgr + 0x114, &to, 4);
+    cb_safecopy(mgr + 0x118, &to, 4);
+    static DWORD s_logAt = 0; DWORD t = GetTickCount();
+    if (t - s_logAt > 10000) { s_logAt = t; Log("input: the menus belonged to a bot's controller (game pad %d); gave them back to your controller (game pad %d)", fix >= 0 ? cur : cur2, to); }
+}
 static void UiRead() {
     GameUi u;
     if (g_ctxMain) { BYTE b; if (Rd(g_ctxMain + 0x2f3d, b)) u.ctxPaused = b ? 1 : 0; }
     BYTE* app = (BYTE*)g_testApp;
     if (!app) { BYTE* base = (BYTE*)GetModuleHandleA(nullptr); Rd(base + 0x391294, app); }
     BYTE* p = nullptr; BYTE* ctx = nullptr;
+    {   // v0.7.1: the native g_bInLobby flag (LOBBY sets it to 1 once character select runs), read even while we
+        // have no game context locked, so the bots can still tell character select when the movie reading is blind.
+        int lob = -1;
+        if (app && MapGet(app + 0x814, 0x11e, lob)) InterlockedExchange(&g_uiLobbyRaw, lob == 1 ? 1 : 0);
+        else InterlockedExchange(&g_uiLobbyRaw, -1);
+        int mp = -1, mn = -1;   // v0.7.2: g_bMap / g_bMenu too, so the world map is recognised without reading the movie
+        {   int ex = -1; if (app && MapGet(app + 0x814, 0x113, ex)) InterlockedExchange(&g_uiExitRaw, ex ? 1 : 0); else InterlockedExchange(&g_uiExitRaw, -1); }
+        if (app && MapGet(app + 0x814, 0x118, mp)) InterlockedExchange(&g_uiMapRaw, mp == 1 ? 1 : 0); else InterlockedExchange(&g_uiMapRaw, -1);
+        if (app && MapGet(app + 0x814, 0x119, mn)) InterlockedExchange(&g_uiMenuRaw, mn == 1 ? 1 : 0); else InterlockedExchange(&g_uiMenuRaw, -1);
+    }
     if (app && Rd(app + 0x190, p) && p && Rd(p + 0x70, ctx) && ctx && ctx == g_ctxMain) {
         u.appOk = true;
         Rd(app + 0x3c, u.mask); Rd(app + 0x7ac, u.screen);
@@ -1721,13 +2016,13 @@ static void UiRead() {
             if (!mgr) { BYTE* base = (BYTE*)GetModuleHandleA(nullptr); Rd(base + 0x391284, mgr); }
             int v = -1; if (mgr && Rd(mgr + 0x118, v) && v >= 0 && v <= 3) owner = v;
         }
-        if (owner != (int)g_pauseOwner) Log("input: pause menu %s", owner >= 0 ? "opened" : "closed");
+        if (owner != (int)g_pauseOwner) LogDiag("input: pause menu %s", owner >= 0 ? "opened" : "closed");
         InterlockedExchange(&g_pauseOwner, owner);
     }
     static DWORD s_logAt = 0; DWORD tnow = GetTickCount();
     if (u != g_uiLogged && tnow - s_logAt >= 250) {
         g_uiLogged = u; s_logAt = tnow;
-        Log("ui: paused %d | engine %s mask 0x%lx screen %08lx | port states %d %d %d %d | pause player %d | menu %d loading %d map %d lobby %d hud_hidden %d no_pause %d",
+        LogDiag("ui: paused %d | engine %s mask 0x%lx screen %08lx | port states %d %d %d %d | pause player %d | menu %d loading %d map %d lobby %d hud_hidden %d no_pause %d",
             u.ctxPaused, u.appOk ? "ok" : "unverified", (unsigned long)u.mask, (unsigned long)u.screen, u.port[0], u.port[1], u.port[2], u.port[3],
             u.pausePlayer, u.menu, u.loading, u.map, u.lobby, u.hudHidden, u.noPause);
     }
@@ -1749,12 +2044,39 @@ bool GameUiBlocked(bool inLevel, const char** why) {
     return w != nullptr;
 }
 
+// ---- v0.7.2e re-lock: forget everything cached about the game movie and find it again. Requested (from any thread) with
+// GameStateRelock(); done at the top of the next GameStateTick. Used when the game goes back to the title menu, when state reading
+// resumes after being idle (all bots were off), and by the bots when the screen has been unreadable for a few seconds.
+static volatile LONG g_relockReq = 0; static char g_relockWhy[96] = "";
+void GameStateRelock(const char* why) {   // full: also drops the names index
+    strncpy(g_relockWhy, why ? why : "?", sizeof(g_relockWhy) - 1); g_relockWhy[sizeof(g_relockWhy) - 1] = 0;
+    InterlockedExchange(&g_relockReq, 1);
+}
+static void DoRelock(const char* why, DWORD now, bool forgetNames = true) {
+    int off = 0; for (int k = 0; k < kStepCount; ++k) off += g_stepOff[k] ? 1 : 0;
+    Log("state: re-locking onto the game (%s): context %s, names %lu/%lu indexed, %d read step(s) were off, reading was %s",
+        why, g_ctxMain ? "known" : "not locked", (unsigned long)g_idxDone, (unsigned long)g_idxTarget, off, g_disabled ? "DISABLED" : "on");
+    g_ctxMain = nullptr; g_ctxMainFailAt = 0; g_ctxLockedAt = 0;
+    for (auto& i : g_ctxs) if (i.ctx) { i.status = 0; i.checkedAt = 0; }
+    g_job.phase = kJobIdle; g_job.lp = nullptr; g_job.ctx = nullptr;
+    if (forgetNames) NamesForget();   // (the names signature check also catches a reload that reused the table address)
+    memset(g_stepOff, 0, sizeof(g_stepOff)); memset(g_stepStrikes, 0, sizeof(g_stepStrikes));
+    g_disabled = false; g_badWindows = 0; g_cbWinAt = 0; g_cbWinFrames = 0; g_cbWinMs = 0;
+    g_lastRoot = nullptr; g_lastJobAt = 0;
+    (void)now;
+}
+void GameStateTestRelock(const char* why) { DoRelock(why, GetTickCount()); }
+unsigned long GameStateNamesDone() { return (unsigned long)g_idxDone; }
+
 void GameStateTick() {
+    if (g_relockReq && g_hookOk) { InterlockedExchange(&g_relockReq, 0); DoRelock(g_relockWhy, GetTickCount()); }
     if (!g_hookOk || g_disabled) return;
     {
-        bool want = g_BotConfig.diagnostics;
-        for (int i = 0; i < kBotSlotCount; ++i) want |= g_BotConfig.slot[i].enabled;
+        bool want = g_BotConfig.diagnostics, bots = false;
+        for (int i = 0; i < kBotSlotCount; ++i) bots |= g_BotConfig.slot[i].enabled || g_BotConfig.status[i].connected;
+        want |= bots;
         if (want) UiRead();
+        if (bots) GuardPrimaryPad();   // v0.7.1
     }
     ++g_frameNo;
     DWORD now = GetTickCount();
@@ -1799,7 +2121,7 @@ void GameStateTick() {
             for (int k = 0; k < kStepCount; ++k)
                 if (g_stepMax[k] > 0 && so < 360) so += _snprintf(stepsTxt + so, sizeof(stepsTxt) - so, " %s %.2f%s", StepName(k), g_stepMax[k], g_stepOff[k] ? "(off)" : "");
             memset(g_stepMax, 0, sizeof(g_stepMax));
-            Log("perf: %lu frames, state work on %lu: avg %.3f ms/frame overall, avg %.3f ms on working frames, max %.3f ms, "
+            LogDiag("perf: %lu frames, state work on %lu: avg %.3f ms/frame overall, avg %.3f ms on working frames, max %.3f ms, "
                 "%lu over 0.5 ms | %lu snapshots | ms per section in 10 s: %s | guarded-read faults %lu | script calls %lu/s | "
                 "context %s (%d candidates) | names %lu/%lu indexed | step max ms:%s",
                 (unsigned long)g_statFrames, (unsigned long)g_statWorkFrames,
@@ -1817,7 +2139,9 @@ void GameStateTick() {
     for (int i = 0; i < kBotSlotCount; ++i) anyBot |= g_BotConfig.slot[i].enabled;
     // v0.6.2: the deer chase's logs move ~1000 px/s; read 3x as often there so the jump timing isn't 100 ms stale
     DWORD period = anyBot ? (g_fastState ? 33 : 100) : (g_BotConfig.diagnostics ? 1000 : 0);
-    if (!period) { g_job.phase = kJobIdle; return; }          // nothing wants state: zero work
+    static DWORD s_idleSince = 0;      // v0.7.2e: state reading was off (no bot on): the movie may have been reloaded meanwhile
+    if (!period) { if (!s_idleSince) s_idleSince = now; g_job.phase = kJobIdle; return; }          // nothing wants state: zero work
+    if (s_idleSince) { DWORD idle = now - s_idleSince; s_idleSince = 0; if (idle > 4000) { char w[64]; _snprintf(w, sizeof(w), "state reading resumed after %lu s idle", (unsigned long)(idle / 1000)); DoRelock(w, now, false); } }
     bool indexing = g_ctxMain && g_namesTable && !NamesComplete();
     bool searching = !g_ctxMain;
     if (g_job.phase == kJobIdle && !indexing && now - g_lastJobAt < (searching ? 250 : period)) return;   // nothing due
@@ -1834,6 +2158,7 @@ void GameStateTick() {
             g_ctxMain = nullptr;
         } else {
             NamesSelect(T);
+            if (!NamesSigCheck()) { Log("state: the game's names table at %p changed contents (movie reloaded); re-indexing", T); NamesForget(); NamesSelect(T); }
             if (!NamesComplete()) NamesIndexStep();             // spread over frames, 0.5 ms per step
             if (NamesComplete() && !OverBudget()) {
                 if (g_job.phase == kJobIdle || g_job.ctx != ctx) { JobStart(ctx); g_lastJobAt = now; }
@@ -1912,9 +2237,9 @@ static const int kMenuToGameId[32] = {
 // slots; the user's Character Creator characters fill them in order (savesmap slot n -> id 32 + n). The ids come from
 // the live lobby list (g_offered); the NAMES are not in the script world (native AttachSkinGraphic), so they are read
 // from the files the game keeps:
-//   <steam>\userdata\<uid>\204360\remote\ccpbp_config.dat   <savesmap><save slot="1"><local>customlocal</local></save>
-//                                                            <save slot="2"><id>1000000001</id></save> ...
-//   <game>\data\pbplocal\<local>\pbp.xml                     <character displayname="CustomKnight">
+//   <steam>\userdata\<uid>\204360\remote\ccpbp_config.dat   <savesmap><save slot="1"><local>aliceblue</local></save>
+//                                                            <save slot="2"><id>3750412886</id></save> ...
+//   <game>\data\pbplocal\<local>\pbp.xml                     <character displayname="UNTITLED">
 //   <steamapps>\workshop\content\204360\<id>\<NAME>          (workshop item: the one file is named after the character)
 struct Roster { int n = 0; int id[kGsMaxChars]; char name[kGsMaxChars][40]; };
 static Roster g_roster[2];
@@ -2032,7 +2357,7 @@ static void ScanCustomFiles() {
         if (what[0] && slot >= 1 && id < kGsMaxChars) {
             if (!name[0]) wsprintfA(name, "Custom %d", id);
             strncpy(g_diskName[id], name, sizeof(g_diskName[id]) - 1); g_diskHas[id] = true; ++found;
-            Log("roster: save slot %d (%s) -> game id %d '%s'", slot, what, id, name);
+            LogDiag("roster: save slot %d (%s) -> game id %d '%s'", slot, what, id, name);
         }
         p = end;
     }

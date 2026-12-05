@@ -19,6 +19,7 @@
 #include "botai.h"
 #include "botconfig.h"
 #include "log.h"
+#include "botini.h"
 
 namespace castlebots {
 
@@ -71,11 +72,15 @@ struct Ai {
     bool buying = false; int shopSeq = -1;
     ULONGLONG airSpinLogAt = 0, throwLogAt = 0, arrowLogAt = 0, bowLogAt = 0;
     bool magicFavLogged = false;   // v0.6.2
+    ULONGLONG potReserveLogAt = 0; // v0.7.0
 };
 Ai g_ai[kBotSlotCount];
 
 unsigned Rand(Ai& a) { a.rng = a.rng * 1103515245u + 12345u; return (a.rng >> 16) & 0x7fff; }
 bool Chance(Ai& a, int pct) { return (int)(Rand(a) % 100) < pct; }
+// v0.7.0 ini magic_usage (0..100, 50 = default): scales a casting chance; 0 = never.
+static int IniPct(int pct) { int v = pct * g_Ini.magicUsage / 50; return v > 100 ? 100 : v; }
+static int IniPct(bool) { return g_Ini.magicUsage >= 50 ? 100 : g_Ini.magicUsage * 2; }
 
 void Queue(Ai& a, const Step* s, int n, ULONGLONG now, int kind = kQOther) {
     if (n > kQMax) n = kQMax;
@@ -105,7 +110,9 @@ ULONGLONG g_activeAt[kBotSlotCount];
 ULONGLONG g_lastCastAt = 0;        // any bot's last magic cast (stagger: bots don't all cast at once)
 int g_myIdx[kBotSlotCount] = { -1, -1, -1 };   // player index (0..3) each bot drives, from its last tick
 int g_shopClaim[kBotSlotCount];    // storeN a bot is buying at (0 = none)
-int g_bowClaim[kBotSlotCount] = { -1, -1, -1 };   // pickup index claimed for a bow
+int g_bowClaim[kBotSlotCount] = { -1, -1, -1 };
+struct WepClaim { int i = -1, seq = -1; float x = 0, y = 0; ULONGLONG at = 0; };
+static WepClaim g_wepClaim[kBotSlotCount];   // v0.7.0 map weapon a bot is going for   // pickup index claimed for a bow
 ULONGLONG g_nowMs = 0;
 float g_leadX = 0; bool g_leadKnown = false;   // P1's x this tick (DoorInterior for a door in the middle of a room)
 
@@ -281,7 +288,7 @@ void DoorLog(DoorAi& D, int pn, int door, ULONGLONG now, const char* fmt, int a1
     if (door == D.zoneLogDoor && now - D.zoneLogAt < 3000) return;
     D.zoneLogDoor = door; D.zoneLogAt = now;
     char msg[200]; snprintf(msg, sizeof(msg), fmt, a1, a2);
-    Log("ai: door zone: P%d %s", pn, msg);
+    LogDiag("ai: door zone: P%d %s", pn, msg);
 }
 bool InAnyDoorZone(const GameSnapshot& gs, float x, float y, const GsPlayer* lead) {
     for (int i = 0; i < gs.doorCount; ++i) if (InDoorZone(gs, gs.doors[i], x, y) && !LeaderAtDoor(gs, gs.doors[i], lead)) return true;
@@ -335,14 +342,14 @@ static VPadState BotAiTickBody(int slot, int gamePad, const GameSnapshot& gs, UL
         if (D.lastTick && now - D.lastTick > 250 && !D.released) {
             ULONGLONG gap = now - D.lastTick;
             D.entryAt += gap; D.pausedMs += gap;
-            Log("ai: door zone: P%d entry hold paused for %d ms (game paused); the hold clock was stopped", slot + 2, (int)gap);
+            LogDiag("ai: door zone: P%d entry hold paused for %d ms (game paused); the hold clock was stopped", slot + 2, (int)gap);
         }
         D.lastTick = now;
         if (gs.inLevel && gs.entrySeq != D.seq) {
             D.seq = gs.entrySeq; D.entryAt = now; D.anchored = false; D.released = false; D.pausedMs = 0;
             g_ai[slot].qn = 0;
             g_entryDoor = gs.spawnPortal; g_entryLockUntil = ~0ull;
-            Log("ai: door zone: P%d entered a new room (door %d); holding still until P1 walks in", slot + 2, gs.spawnPortal);
+            LogDiag("ai: door zone: P%d entered a new room (door %d); holding still until P1 walks in", slot + 2, gs.spawnPortal);
         }
         if (!D.released && mi >= 0) {
             if (!D.anchored && now - D.entryAt >= 1500 && lead) { D.anchored = true; D.ax = lead->x; D.ay = lead->y; }
@@ -353,7 +360,7 @@ static VPadState BotAiTickBody(int slot, int gamePad, const GameSnapshot& gs, UL
             if (moved || now - D.entryAt > 15000 || (foeClose && now - D.entryAt >= 1500)) {
                 D.released = true;
                 g_entryLockUntil = now + 4000;     // the entry door stays off-limits a little longer
-                Log("ai: door zone: P%d moving again (%s)", slot + 2, moved ? "P1 walked away from the door" : foeClose ? "an enemy is close" : "15 s passed");
+                LogDiag("ai: door zone: P%d moving again (%s)", slot + 2, moved ? "P1 walked away from the door" : foeClose ? "an enemy is close" : "15 s passed");
             } else return VPadState();
         }
     }
@@ -372,7 +379,7 @@ static VPadState BotAiTickBody(int slot, int gamePad, const GameSnapshot& gs, UL
         if (i >= 0 && NearStore(gs, gs.players[i])) {
             out.buttons = (WORD)((out.buttons & ~kPadX) | kPadY);
             Ai& a = g_ai[slot];
-            if (now - a.shopLogAt > 5000) { a.shopLogAt = now; Log("ai: P%d is at a shop counter; not pressing X (not buying)", slot + 2); }
+            if (now - a.shopLogAt > 5000) { a.shopLogAt = now; LogDiag("ai: P%d is at a shop counter; not pressing X (not buying)", slot + 2); }
         }
     }
     return out;
@@ -392,14 +399,303 @@ static VsState g_vs[kBotSlotCount];
 
 static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now);
 
+static SHORT AStick(float d, float dead) { if (fabsf(d) <= dead) return 0; float v = fabsf(d) > 40 ? 32000.f : 9000.f + fabsf(d) * 575.f; if (v > 32000) v = 32000; return (SHORT)(d > 0 ? v : -v); }
+// ---------------------------------------------------------------- v0.7.0 arena special modes
+// p_game.specialmode: 1 quickdraw (bow, weapon 99, equipped 1; flaming arrow pickups item_type 100), 2 treasure
+// (shovel, dig the X marks), 3 beefy (non-beefy: X/Y/B = "reach" eats a chicken in front (< 70 px, |dy| < 20) or grabs
+// a non-beefy opponent; beefy: normal punches / grabs).
+struct ArenaOv { ULONGLONG tapAt = 0, logAt = 0; int tap = 0;
+                 int target = -1; ULONGLONG pickAt = 0, targetLogAt = 0, stuckSince = 0, strafeAt = 0, jumpAt = 0; float lx = -1e9f, ly = -1e9f; ULONGLONG movedAt = 0; int strafeDir = 1; int lastLogTarget = -2; };
+static ArenaOv g_arena[kBotSlotCount];
+static GameSnapshot g_arenaGs[kBotSlotCount];
+// v0.7.2: effective arena mode. p_game.specialmode (or _root.arena_mode) when readable; otherwise the weapon the arena
+// handed out (f_ArenaStart: 99 bow = quickdraw, 100 shovel = treasure, 101 = beefy), else melee (0).
+int ArenaModeOf(const GameSnapshot& gs) {
+    if (!gs.arenaBattle) return -1;
+    if (gs.arenaMode >= 0) return gs.arenaMode;
+    for (int i = 0; i < 4; ++i) { const GsPlayer& p = gs.players[i]; if (!p.present) continue;
+        if (p.weapon == 99) return 1; if (p.weapon == 100) return 2; if (p.weapon == 101) return 3; }
+    return 0;
+}
+static const char* ArenaModeName(int m) { return m == 0 ? "melee" : m == 1 ? "quickdraw" : m == 2 ? "treasure" : m == 3 ? "beefy" : "unknown"; }
+static bool ArenaSpecial(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now, VPadState& out) {
+    const int amode = ArenaModeOf(gs);
+    if (amode < 1 || amode > 3) return false;
+    bool isBot[4] = {}; bool fb;
+    int mi = MapPlayers(gs, slot, gamePad, isBot, fb);
+    if (mi < 0) {
+        static ULONGLONG s_noMe[kBotSlotCount] = {};
+        if (now - s_noMe[slot] > 5000) { s_noMe[slot] = now; Log("bots: P%d arena %s: can't find its own player (game pad %d); not fighting", slot + 2, ArenaModeName(amode), gamePad); }
+        return false;
+    }
+    const GsPlayer& me = gs.players[mi];
+    if (!me.alive || me.health <= 0) { out = VPadState(); return true; }
+    ArenaOv& o = g_arena[slot]; const int pn = slot + 2;
+    auto tap = [&](WORD b, ULONGLONG down, ULONGLONG period) {
+        if (!o.tapAt) o.tapAt = now;
+        if (now - o.tapAt < down) out.buttons |= b;
+        else if (now - o.tapAt >= period) o.tapAt = now;
+    };
+    if (amode == 2) return false;   // treasure: handled by the dig logic of the layer (vs flag cleared by caller)
+    // opponents / teammates by flag; keep the same target for a while (no flip-flopping), spread the bots over the opponents
+    const GsPlayer* opp = nullptr; float od = 1e9f; int oppIdx = -1;
+    {
+        bool keep = o.target >= 0 && o.target < 4 && o.target != mi && gs.players[o.target].present && gs.players[o.target].alive
+                    && gs.players[o.target].health > 0 && !(me.flag && gs.players[o.target].flag == me.flag) && now - o.pickAt < 2500;
+        if (!keep) {
+            float bd = 1e9f; int best = -1;
+            for (int i = 0; i < 4; ++i) {
+                const GsPlayer& p = gs.players[i];
+                if (i == mi || !p.present || !p.alive || p.health <= 0) continue;
+                if (me.flag && p.flag == me.flag) continue;
+                int taken = 0;
+                for (int k = 0; k < kBotSlotCount; ++k) if (k != slot && g_arena[k].target == i && now - g_activeAt[k] < 1500) ++taken;
+                float d = fabsf(p.x - me.x) + 2 * fabsf(p.y - me.y) + 150.f * taken;
+                if (d < bd) { bd = d; best = i; }
+            }
+            o.target = best; o.pickAt = now;
+        }
+        if (o.target >= 0) { oppIdx = o.target; opp = &gs.players[o.target]; od = fabsf(opp->x - me.x) + 2 * fabsf(opp->y - me.y); }
+    }
+    g_activeAt[slot] = now;
+    if (o.target != o.lastLogTarget && now - o.targetLogAt > 1500) {   // essential: what mode and target the bot chose
+        o.targetLogAt = now; o.lastLogTarget = o.target;
+        if (opp) Log("bots: P%d arena %s (specialmode %d, vs_fight %d): target P%d (%s) at (%d,%d), me at (%d,%d) flag %d vs %d",
+            slot + 2, ArenaModeName(amode), gs.arenaMode, gs.vsFight ? 1 : 0, opp->num, isBot[oppIdx] ? "bot" : "human", (int)opp->x, (int)opp->y, (int)me.x, (int)me.y, me.flag, opp->flag);
+        else Log("bots: P%d arena %s (specialmode %d): no opponent alive (me flag %d)", slot + 2, ArenaModeName(amode), gs.arenaMode, me.flag);
+    }
+    out = VPadState();
+    if (amode == 1) {   // quickdraw: close in on the opponent, face them, line up in depth and keep shooting; never idle
+        const GsThing* arrowPk = nullptr; float pd = 1e9f;
+        for (int i = 0; i < gs.pickupCount; ++i) { const GsThing& p = gs.pickups[i];
+            if (p.kind != 100) continue;
+            float d = fabsf(p.x - me.x) + 2 * fabsf(p.y - me.y);
+            if (d < pd) { pd = d; arrowPk = &p; } }
+        // where is the middle of the fight? (average of everybody, used when nobody to aim at and for un-sticking)
+        float cx = me.x, cy = me.y; int cn = 1;
+        for (int i = 0; i < 4; ++i) { const GsPlayer& p = gs.players[i]; if (i == mi || !p.present || !p.alive) continue; cx += p.x; cy += p.y; ++cn; }
+        cx /= cn; cy /= cn;
+        float tx = opp ? opp->x : cx, ty = opp ? opp->y : cy;
+        bool grabArrow = arrowPk && (!opp || pd < 260);
+        if (grabArrow) { tx = arrowPk->x; ty = arrowPk->y; }
+        // incoming arrows in our lane: step out in depth
+        bool dodge = false;
+        for (int i = 0; i < gs.projCount; ++i) { const auto& pr = gs.projs[i];
+            float dx = me.x - pr.x;
+            if (pr.vx * dx > 0 && fabsf(dx) < 260 && fabsf(pr.y - me.y) < 22) dodge = true; }
+        // Arrow reach: f_Shoot -> speed_x = arrow_speed_x (21 + 1.15*agility px/frame), speed_y -5, gravity 1: the arrow
+        // lands after ~19 frames, so it flies ~19*speed_x px (420 at agility 1). Shoot from inside 90% of that, stand off at 65%.
+        float asp = me.arrowSpeed >= 10 && me.arrowSpeed < 200 ? me.arrowSpeed : 22.f;
+        float range = asp * 19.f; if (range > 620.f) range = 620.f;
+        const float kShootRange = range * 0.9f, kStandoff = range * 0.65f;
+        float dxo = opp ? opp->x - me.x : 0;
+        int want = opp ? (dxo >= 0 ? 1 : -1) : (cx >= me.x ? 1 : -1);
+        // anything solid between us and the target on its lane (pillar/statue/gate in the breakables list)?
+        const GsThing* block = nullptr;
+        if (opp) {
+            float lo0 = fminf(me.x, opp->x), hi0 = fmaxf(me.x, opp->x);
+            for (int i = 0; i < gs.breakableCount && i < kGsMaxBreakables; ++i) { const GsThing& b = gs.breakables[i];
+                if (b.kind != 1 && b.kind != 3 && b.kind != 7) continue;
+                float hw = b.w > 0 ? b.w : 24.f;
+                if (b.x < lo0 - hw * 0.5f || b.x > hi0 + hw * 0.5f) continue;   // (its half width counts: standing beside it is still behind it)
+                if (fabsf(b.y - opp->y) < 34.f + hw * 0.3f || fabsf(b.y - me.y) < 34.f + hw * 0.3f) { block = &b; break; } }
+        }
+        // horizontal: close in until inside the standoff distance; back off when nose to nose; otherwise hold (but strafe)
+        if (grabArrow) { if (fabsf(tx - me.x) > 6) out.lx = AStick(tx - me.x, 4); }
+        else if (!opp) { if (fabsf(cx - me.x) > 60) out.lx = AStick(cx - me.x, 30); }
+        else if (fabsf(dxo) > kStandoff) out.lx = (SHORT)(want * 30000);
+        else if (fabsf(dxo) < 110) out.lx = (SHORT)(-want * 22000);
+        else if (me.facing && me.facing != want) out.lx = (SHORT)(want * 9000);       // a nudge turns us to face them
+        if (block && opp) out.lx = (SHORT)(want * 22000);   // a pillar is between us: go past it (can't shoot through it)
+        // never sit at the screen edge: step in when we're within 90 px of it
+        if (gs.edgeR > gs.edgeL + 300) {
+            if (me.x < gs.edgeL + 90) out.lx = 22000; else if (me.x > gs.edgeR - 90) out.lx = -22000;
+        }
+        // depth: line up with the target's lane; when lined up keep strafing a little so we're never a still target
+        float dy = ty - me.y;
+        float dodgeDir = 0;
+        for (int i = 0; i < gs.projCount; ++i) { const auto& pr = gs.projs[i];
+            if (pr.owner == me.num) continue;   // our own arrow
+            float dxp = me.x - pr.x;
+            if (pr.vx * dxp > 0 && fabsf(dxp) < 300 && fabsf(pr.y - me.y) < 24) dodgeDir = pr.y >= me.y ? -1.f : 1.f; }
+        bool dodging = dodgeDir != 0;
+        if (dodging) out.ly = (SHORT)(26000 * (dodgeDir < 0 ? 1 : -1));   // stick up = smaller y: pr.y>=me.y -> go up
+        else if (block && opp) {   // go round the obstacle: keep out of its lane (>= 50 px) and keep walking past it
+            float by = block->y;
+            if (fabsf(me.y - by) < 50.f) out.ly = (SHORT)((me.y >= by) ? -22000 : 22000);
+        }
+        else if (fabsf(dy) > 8) out.ly = AStick(-dy, 4);
+        else if (now - o.strafeAt > 900) { o.strafeAt = now; o.strafeDir = -o.strafeDir; }
+        if (!out.ly && fabsf(dy) <= 8 && now - o.strafeAt < 350) out.ly = (SHORT)(11000 * o.strafeDir);
+        // stuck? (wanted to move but didn't): hop (A) toward the target and push toward the middle
+        bool wantMove = out.lx || out.ly;
+        if (fabsf(me.x - o.lx) > 3 || fabsf(me.y - o.ly) > 3 || !wantMove) { o.lx = me.x; o.ly = me.y; o.movedAt = now; o.stuckSince = 0; }
+        else if (now - o.movedAt > 1200) {
+            if (!o.stuckSince) { o.stuckSince = now; Log("bots: P%d arena quickdraw: stuck at (%d,%d); jumping toward the middle", slot + 2, (int)me.x, (int)me.y); }
+            if (!opp || fabsf(dxo) > 60) out.lx = AStick((opp ? opp->x : cx) - me.x, 5);
+            if (now - o.jumpAt > 900) { o.jumpAt = now; }
+            if (now - o.jumpAt < 120) out.buttons |= kPadA;
+        }
+        // shoot only when the arrow can land: facing them, within reach, on their lane (+-20 depth), nothing in between
+        bool inLane = opp && fabsf(opp->y - me.y) <= 20;
+        bool inReach = opp && fabsf(dxo) <= kShootRange;
+        bool fire = opp && me.facing == want && inLane && inReach && !block;
+        if (fire) tap(kPadB, 80, 420);
+        if (opp && now - o.logAt > 4000) {
+            o.logAt = now;
+            Log("bots: P%d arena quickdraw: range %d px (arrow %d px/frame), target P%d dx %d dy %d -> %s%s", slot + 2, (int)range, (int)asp, opp->num, (int)dxo, (int)dy,
+                fire ? "firing" : !inReach ? "closing in (out of range)" : !inLane ? "lining up on its lane" : block ? "going round an obstacle" : "turning to face",
+                dodging ? ", sidestepping an arrow" : "");
+        }
+        if (now - o.logAt > 5000) { o.logAt = now; LogDiag("ai: P%d arena quickdraw%s%s dx %d dy %d", pn, dodge ? " dodging an arrow" : "", arrowPk ? ", flaming arrow on the field" : "", (int)dxo, (int)dy); }
+        return true;
+    }
+    // beefy
+    if (!me.beefy) {
+        const auto* ch = (decltype(&gs.chickens[0]))nullptr; float cd = 1e9f;
+        for (int i = 0; i < gs.chickenCount; ++i) { const auto& c = gs.chickens[i];
+            float d = fabsf(c.x - me.x) + 2 * fabsf(c.y - me.y);
+            if (d < cd) { cd = d; ch = &c; } }
+        if (ch) {
+            // stand so the chicken is 10..60 px in front
+            int want = ch->x >= me.x ? 1 : -1;
+            float tx = ch->x - want * 35.f;
+            out.lx = AStick(tx - me.x, 5);
+            out.ly = AStick(-(ch->y - me.y), 3);
+            float dxf = (ch->x - me.x) * want;
+            if (dxf > -10 && dxf < 70 && fabsf(ch->y - me.y) < 18 && (!me.facing || me.facing == want)) tap(kPadX, 80, 450);
+            if (now - o.logAt > 5000) { o.logAt = now; LogDiag("ai: P%d arena beefy: going for a chicken at (%d,%d)", pn, (int)ch->x, (int)ch->y); }
+            return true;
+        }
+        if (opp) {   // no chicken: reach-grab an opponent
+            float dx = opp->x - me.x;
+            out.lx = AStick(dx - (dx > 0 ? 30.f : -30.f), 5);
+            out.ly = AStick(-(opp->y - me.y), 3);
+            if (fabsf(dx) < 60 && fabsf(opp->y - me.y) < 10) tap(kPadX, 80, 450);
+        }
+        return true;
+    }
+    return false;   // beefy form: normal fight vs the other team
+}
+
+// v0.7.2 grapple mash. Two beefy players within 85 px / 10 depth grapple (f_BeefyGrapple): both go to PLAYER frame 154,
+// whose enterFrame runs f_GrappleMash for human players: every fresh press of X/Y/A/B adds 1 to grapple_score (f_AnyButtonPressed
+// needs an edge each frame), and the higher score throws the other one. So tap X fast (about 15 Hz) the whole time.
+struct GrappleOv { bool on = false; ULONGLONG since = 0, logAt = 0; int taps = 0; bool wasDown = false; };
+static GrappleOv g_grapple[kBotSlotCount];
+bool GrappleMashTick(int slot, const GsPlayer& me, ULONGLONG now, VPadState& out) {
+    GrappleOv& g = g_grapple[slot];
+    if (!me.alive || !me.grappling) {
+        if (g.on) { g.on = false; Log("bots: P%d grapple over after %d ms (%d X taps)", slot + 2, (int)(now - g.since), g.taps); }
+        return false;
+    }
+    if (!g.on) { g.on = true; g.since = now; g.taps = 0; g.wasDown = false; g.logAt = now;
+        Log("bots: P%d is grappling; mashing X (15 Hz)", slot + 2); }
+    out = VPadState();
+    bool down = ((now - g.since) / 33) % 2 == 0;     // 33 ms down, 33 ms up = 15 presses a second, each a fresh edge
+    if (down) out.buttons |= kPadX;
+    if (down && !g.wasDown) ++g.taps;
+    g.wasDown = down;
+    return true;
+}
+bool GrappleMashTestTick(int slot, const GsPlayer& me, ULONGLONG now, VPadState& out) { return GrappleMashTick(slot, me, now, out); }
+
+
+// ---- v0.7.2d: Arena Treasure Hunt jackpot. A dig that rolls "supertreasure" (1 in 4 in arena treasure) plays FX DefineSprite_1911,
+// which calls f_GoldDrop 23 times at random spots in p_game.goldspace: coins (item_type 8) and gems (item_type 9, gem_type 1..12;
+// 13 = whale gem). Walking within 50 px x / 20 px y of an item picks it up (f_PickupItem / the pickup loop at MAIN 24486), worth
+// 5 gold for item 8 and 5 + gem_type for a gem (12 and 13 = 1). In specialmode 2 f_GetGold also damages every other player by
+// that much, so more gold = more damage. A single dig drops one item; 4 or more on screen = a jackpot. The bots then drop the
+// shovel work, chase the closest item (higher value wins at similar distance, one bot per item) and go back to digging
+// when the screen is clear or after kLootTimeoutMs.
+static const int kLootStart = 4;
+static const ULONGLONG kLootTimeoutMs = 20000, kLootGiveUpMs = 12000;
+int LootValue(const GsThing& p) {
+    if (p.kind == 8) return 5;
+    if (p.kind == 13) return 1;
+    if (p.kind == 9) return p.gem >= 12 ? 1 : 5 + (p.gem > 0 ? p.gem : 1);
+    return 0;
+}
+struct LootState { bool on = false; ULONGLONG since = 0, giveUpUntil = 0, logAt = 0; int startN = 0; bool hasT = false; float tx = 0, ty = 0; };
+struct LootClaim { bool on = false; float x = 0, y = 0; ULONGLONG at = 0; };
+static LootState g_loot[kBotSlotCount];
+static LootClaim g_lootClaim[kBotSlotCount];
+static SHORT LootStick(float d, float dead) { if (fabsf(d) <= dead) return 0; float v = fabsf(d) > 40 ? 32000.f : 9000.f + fabsf(d) * 575.f; if (v > 32000) v = 32000; return (SHORT)(d > 0 ? v : -v); }
+static bool TreasureLoot(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now, VPadState& out) {
+    LootState& L = g_loot[slot];
+    bool ib[4] = {}; bool fb;
+    int gi = MapPlayers(gs, slot, gamePad, ib, fb);
+    auto stop = [&]() { L.on = false; L.hasT = false; g_lootClaim[slot].on = false; };
+    if (gi < 0 || !gs.players[gi].alive) { if (L.on) stop(); return false; }
+    const GsPlayer& me = gs.players[gi];
+    int n = 0;
+    for (int i = 0; i < gs.pickupCount; ++i) if (IsGold(gs.pickups[i].kind) && gs.pickups[i].onScreen) ++n;
+    if (n == 0) L.giveUpUntil = 0;
+    bool busy = me.blobbed || me.antlion || me.batHead || me.buried || me.onCatapult || me.ripping || me.digMash || me.digging || me.horsePtr;
+    if (!L.on) {
+        if (n < kLootStart || busy || now < L.giveUpUntil) return false;
+        L.on = true; L.since = now; L.startN = n; L.hasT = false;
+        if (now - L.logAt > 2000) { L.logAt = now; Log("bots: P%d treasure hunt: jackpot, %d loot items on screen -> chasing the loot", slot + 2, n); }
+    }
+    if (n == 0) {
+        { L.logAt = now; Log("bots: P%d treasure hunt: no loot left (%d seen) -> back to digging", slot + 2, L.startN); }
+        stop(); return false;
+    }
+    if (now - L.since > kLootTimeoutMs) {
+        L.logAt = now; Log("bots: P%d treasure hunt: loot chase timed out with %d item(s) left -> back to digging", slot + 2, n);
+        stop(); L.giveUpUntil = now + kLootGiveUpMs; return false;
+    }
+    if (busy) return false;
+    int best = -1; float bestCost = 1e9f;
+    for (int i = 0; i < gs.pickupCount; ++i) {
+        const GsThing& p = gs.pickups[i];
+        if (!IsGold(p.kind) || !p.onScreen) continue;
+        float d = fabsf(p.x - me.x) + 2.f * fabsf(p.y - me.y);
+        bool taken = false;
+        for (int k = 0; k < kBotSlotCount && !taken; ++k) {
+            if (k == slot || !g_lootClaim[k].on || now - g_lootClaim[k].at > 800) continue;
+            if (fabsf(g_lootClaim[k].x - p.x) > 6 || fabsf(g_lootClaim[k].y - p.y) > 6) continue;
+                if (k < slot) taken = true;   // the lower slot wins a tie; a later slot's claim never blocks us (it re-plans next tick)
+        }
+        if (taken) continue;
+        float cost = d - 5.f * LootValue(p);
+        if (L.hasT && fabsf(p.x - L.tx) < 6 && fabsf(p.y - L.ty) < 6) cost -= 60.f;   // stick with the current target
+        if (cost < bestCost) { bestCost = cost; best = i; }
+    }
+    if (best < 0) { g_lootClaim[slot].on = false; return false; }   // everything left is another bot's: dig meanwhile
+    const GsThing& t = gs.pickups[best];
+    L.hasT = true; L.tx = t.x; L.ty = t.y;
+    g_lootClaim[slot].on = true; g_lootClaim[slot].x = t.x; g_lootClaim[slot].y = t.y; g_lootClaim[slot].at = now;
+    out = VPadState();
+    out.lx = LootStick(t.x - me.x, 6);
+    out.ly = LootStick(-(t.y - me.y), 3);
+    return true;
+}
+bool TreasureLootTestTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now, VPadState& out) { return TreasureLoot(slot, gamePad, gs, now, out); }
+
 VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now) {
     VsState& V = g_vs[slot];
     const int pn = slot + 2;
+    if (gs.inLevel) {   // v0.7.2: a grapple (arena beefy, or a beefy fighting a beefy enemy) is decided by button mashing
+        bool ib[4] = {}; bool fb2;
+        int gi = MapPlayers(gs, slot, gamePad, ib, fb2);
+        VPadState gm;
+        if (gi >= 0 && GrappleMashTick(slot, gs.players[gi], now, gm)) return gm;
+    }
+    if (gs.inLevel && gs.arenaBattle && ArenaModeOf(gs) >= 1 && ArenaModeOf(gs) <= 3) {
+        VPadState ao;
+        if (ArenaSpecial(slot, gamePad, gs, now, ao)) return ao;
+        if (ArenaModeOf(gs) == 2) {   // treasure: the dig logic lives in the layer, which skips vs fights
+            { VPadState lo; if (TreasureLoot(slot, gamePad, gs, now, lo)) return lo; }   // v0.7.2d jackpot: chase the loot first
+            GameSnapshot& T = g_arenaGs[slot]; T = gs; T.vsFight = false;
+            return BotAiTickLayer(slot, gamePad, T, now);
+        }
+    }
     if (!gs.vsFight) {
-        if (V.on) { V = VsState(); g_vsTarget[slot] = -1; g_ai[slot].qn = 0; Log("ai: P%d princess brawl over; back to teammate rules", pn); }
+        if (V.on) { V = VsState(); g_vsTarget[slot] = -1; g_ai[slot].qn = 0; LogDiag("ai: P%d princess brawl over; back to teammate rules", pn); }
         return BotAiTickLayer(slot, gamePad, gs, now);
     }
-    if (!V.on) { V.on = true; g_ai[slot].qn = 0; Log("ai: P%d princess brawl: fighting the other players", pn); }
+    if (!V.on) { V.on = true; g_ai[slot].qn = 0; LogDiag("ai: P%d princess brawl: fighting the other players", pn); }
     bool isBot[4] = {}; bool fb;
     int mi = MapPlayers(gs, slot, gamePad, isBot, fb);
     g_nowMs = now; g_activeAt[slot] = now; g_myIdx[slot] = mi;
@@ -407,7 +703,7 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
     const GsPlayer& me = gs.players[mi];
     if (!me.alive || me.health <= 0) {                     // knocked out: out of the brawl (no revives in vs)
         g_vsTarget[slot] = -1; g_ai[slot].qn = 0;
-        if (!V.deadLogged) { V.deadLogged = true; Log("ai: P%d is out of the brawl (KO; no revives in the brawl)", pn); }
+        if (!V.deadLogged) { V.deadLogged = true; LogDiag("ai: P%d is out of the brawl (KO; no revives in the brawl)", pn); }
         return VPadState();
     }
     int alive = 0;
@@ -416,13 +712,13 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
         g_vsTarget[slot] = -1; g_ai[slot].qn = 0;
         VPadState out;
         if (!gs.princessKnown) {
-            if (now - V.logAt > 4000) { V.logAt = now; Log("ai: P%d won the brawl but the princess isn't found yet; waiting", pn); }
+            if (now - V.logAt > 4000) { V.logAt = now; LogDiag("ai: P%d won the brawl but the princess isn't found yet; waiting", pn); }
             return out;
         }
         float tx = gs.princessX + (me.x < gs.princessX ? -22.f : 22.f), dx = tx - me.x, dy = gs.princessY - me.y;
         if (dx > 6) out.lx = 32000; else if (dx < -6) out.lx = -32000;
         if (dy > 4) out.ly = -32000; else if (dy < -4) out.ly = 32000;   // stick up = smaller y
-        if (!V.kissLogged) { V.kissLogged = true; Log("ai: P%d WON the brawl; walking to the princess at (%d,%d)", pn, (int)gs.princessX, (int)gs.princessY); }
+        if (!V.kissLogged) { V.kissLogged = true; LogDiag("ai: P%d WON the brawl; walking to the princess at (%d,%d)", pn, (int)gs.princessX, (int)gs.princessY); }
         return out;
     }
     // pick (or keep) a target: another alive player, spread across the bots
@@ -432,13 +728,14 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
         for (int i = 0; i < 4; ++i) {
             const GsPlayer& p = gs.players[i];
             if (i == mi || !p.present || !p.alive || p.health <= 0) continue;
+            if (gs.arenaBattle && me.flag && p.flag == me.flag) continue;   // v0.7.0 arena: same team colour (f_TeamCheck)
             int taken = 0;
             for (int k = 0; k < kBotSlotCount; ++k) if (k != slot && g_vsTarget[k] == i && now - g_activeAt[k] < 1500) ++taken;
             float d = fabsf(p.x - me.x) + 2 * fabsf(p.y - me.y) + 200.f * taken;
             if (i == V.target) d -= 60.f;                   // a little stickiness
             if (d < bd) { bd = d; best = i; }
         }
-        if (best != V.target && best >= 0) Log("ai: P%d brawl target: P%d (%s)", pn, gs.players[best].num, isBot[best] ? "bot" : "human");
+        if (best != V.target && best >= 0) { if (gs.arenaBattle) Log("bots: P%d arena %s (specialmode %d): target P%d (%s)", pn, ArenaModeName(ArenaModeOf(gs)), gs.arenaMode, gs.players[best].num, isBot[best] ? "bot" : "human"); else LogDiag("ai: P%d brawl target: P%d (%s)", pn, gs.players[best].num, isBot[best] ? "bot" : "human"); }
         V.target = best; V.pickAt = now;
     }
     g_vsTarget[slot] = V.target;
@@ -507,6 +804,25 @@ void ReleaseSlot(int slot, Ai& a) {
 }
 
 // ---------------------------------------------------------------- the brain
+// v0.7.0: when a weapon on the map first shows up in the pickups list (per room entry).
+struct MapWepSeen { int seq = -1; int type = 0; float x = 0, y = 0; ULONGLONG at = 0; bool used = false; };
+static MapWepSeen g_mapWep[48];
+static bool MapWeaponReady(int seq, int type, float x, float y, ULONGLONG now) {
+    int free = -1, oldest = 0;
+    for (int i = 0; i < 48; ++i) {
+        MapWepSeen& m = g_mapWep[i];
+        if (m.used && m.seq == seq && m.type == type && fabsf(m.x - x) < 6 && fabsf(m.y - y) < 6) {
+            m.x = x; m.y = y;
+            return now - m.at >= (ULONGLONG)(g_Ini.mapWeaponWait * 1000.f);
+        }
+        if (!m.used && free < 0) free = i;
+        if (m.at < g_mapWep[oldest].at) oldest = i;
+    }
+    MapWepSeen& m = g_mapWep[free >= 0 ? free : oldest];
+    m.used = true; m.seq = seq; m.type = type; m.x = x; m.y = y; m.at = now;
+    return g_Ini.mapWeaponWait <= 0;
+}
+
 VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now) {
     VPadState out;
     Ai& a = g_ai[slot];
@@ -579,7 +895,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     }
     if (me->health <= 0) {                     // 0 hp but not down yet (dying/knocked out): do nothing
         a.qn = 0;
-        if (now - a.zeroLogAt > 4000) { a.zeroLogAt = now; Log("ai: P%d has 0 hp but isn't down yet; doing nothing", pn); }
+        if (now - a.zeroLogAt > 4000) { a.zeroLogAt = now; LogDiag("ai: P%d has 0 hp but isn't down yet; doing nothing", pn); }
         return out;
     }
     // damage taken
@@ -619,7 +935,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         float dx = e.x - me->x, dy = e.y - me->y;
         float d = dx * dx + 4 * dy * dy;
         if (dx * dx + dy * dy < 120 * 120) ++near120;
-        if (lead && fabsf(e.x - lead->x) > 550) continue;          // don't chase far from the humans
+        if (lead && fabsf(e.x - lead->x) > 550.f * (g_Ini.aggression <= 0 ? 0.2f : g_Ini.aggression / 50.f)) continue;   // don't chase far from the humans (ini aggression)
         if (Blacklisted(a, e.x, e.y, now)) continue;
         Aim m = AimAt(e, false);
         if (m.cx - m.hw - 80 > scrR + 10 || m.cx + m.hw + 80 < scrL - 10) continue;   // can't get there (past the screen edge)
@@ -633,17 +949,21 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
             if (!e.onScreen || e.health <= 0 || e.boss || Blacklisted(a, e.x, e.y, now)) continue;
             float dx = e.x - me->x, dy = e.y - me->y;
-            if (fabsf(dx) > 240 || fabsf(dy) > 70) continue;
+            // v0.7.0 Necromancer (level 56): his revived waves kept the bots busy on adds (the "barely attacks him"
+            // report; he has no bubble). Only an add right next to this bot (< 90 px) comes before him there.
+            if (gs.level == 56) { if (fabsf(dx) > 90 || fabsf(dy) > 40) continue; }
+            else if (fabsf(dx) > 240 || fabsf(dy) > 70) continue;
             float d = dx * dx + 4 * dy * dy;
             if (d < ad) { ad = d; add = &e; } }
         if (add) {
-            if (now - a.minionLogAt > 4000) { a.minionLogAt = now; Log("ai: P%d clears an add at (%d,%d) before the boss", pn, (int)add->x, (int)add->y); }
+            if (now - a.minionLogAt > 4000) { a.minionLogAt = now; LogDiag("ai: P%d clears an add at (%d,%d) before the boss", pn, (int)add->x, (int)add->y); }
             foe = add; foeD = ad;
         }
     }
-    // ---- better weapon
+    // ---- better weapon (v0.7.0: map weapons must have lain there map_weapon_wait_seconds (default 2) so the
+    // player can grab them first; only stronger than the bot's own; weapon_pickup=0 turns it off)
     const GsThing* wep = nullptr; float wepScore = 0;
-    {
+    if (g_Ini.weaponPickup) {
         int curLvl; float cur = Score(me->weapon, curLvl);
         for (int i = 0; i < gs.pickupCount; ++i) {
             const GsThing& p = gs.pickups[i];
@@ -651,6 +971,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (fabsf(p.x - me->x) > 400 || Blacklisted(a, p.x, p.y, now) || InAnyDoorZone(gs, p.x, p.y, lead)) continue;
             int lvl; float sc = Score(p.weaponType, lvl);
             if (me->level < lvl || sc <= cur || sc <= wepScore) continue;
+            if (!MapWeaponReady(gs.entrySeq, p.weaponType, p.x, p.y, now)) continue;
             wep = &p; wepScore = sc;
         }
     }
@@ -676,6 +997,15 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (mine && d < bd) { bd = d; bowPk = &p; bowPkIdx = i; }
         }
         if (bowPk) g_bowClaim[slot] = bowPkIdx;
+        // v0.7.0 unclaimed map weapons: if another active bot is already going for this weapon, skip it
+        if (wep) {
+            for (int k = 0; k < kBotSlotCount; ++k) {
+                if (k == slot || g_wepClaim[k].i < 0 || now - g_wepClaim[k].at > 1000) continue;
+                if (g_wepClaim[k].seq == gs.entrySeq && fabsf(g_wepClaim[k].x - wep->x) < 6 && fabsf(g_wepClaim[k].y - wep->y) < 6 && k < slot) { wep = nullptr; break; }
+            }
+        }
+        if (wep) { g_wepClaim[slot].i = 1; g_wepClaim[slot].seq = gs.entrySeq; g_wepClaim[slot].x = wep->x; g_wepClaim[slot].y = wep->y; g_wepClaim[slot].at = now; }
+        else g_wepClaim[slot].i = -1;
     }
     // ---- breakables: props (barrels, round tables, chairs) and grass, one bot per target, only with no enemies on screen.
     // Each bot takes the nearest target no other bot has claimed. A bot much closer (by 60+) than the
@@ -727,7 +1057,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         if (!foeClose) {
             for (int i = 0; i < gs.breakableCount; ++i) {
                 const GsThing& b = gs.breakables[i];
-                if ((b.kind != 7 && b.kind != 1) || b.health <= 0) continue;
+                if ((b.kind != 7 && b.kind != 1 && b.kind != 8) || b.health <= 0) continue;   // v0.7.0 kind 8 = purple crystal
                 float bx = b.hitW > 0 ? b.hitX : b.x;
                 if (fabsf(bx - me->x) > 300 || fabsf(b.y - me->y) > 200) continue;
                 if (!b.onScreen && fabsf(bx - me->x) > 200) continue;
@@ -782,9 +1112,9 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         }
         if (foodWhy != a.foodWhy && nearest && foodWhy >= 1 && now - a.foodLogAt > 1500) {
             a.foodLogAt = now;
-            if (foodWhy == 1) Log("ai: P%d hp %d%% -> going for food (type %d) at (%d,%d)", pn, (int)(HpRatio(*me) * 100), nearest->kind, (int)nearest->x, (int)nearest->y);
-            else if (foodWhy == 2) Log("ai: P%d hp %d%% but P%d (human) is at %d%%; leaving the food for them", pn, (int)(HpRatio(*me) * 100), lowHuman->num, (int)(HpRatio(*lowHuman) * 100));
-            else Log("ai: P%d hp %d%%; another bot needs the food more", pn, (int)(HpRatio(*me) * 100));
+            if (foodWhy == 1) LogDiag("ai: P%d hp %d%% -> going for food (type %d) at (%d,%d)", pn, (int)(HpRatio(*me) * 100), nearest->kind, (int)nearest->x, (int)nearest->y);
+            else if (foodWhy == 2) LogDiag("ai: P%d hp %d%% but P%d (human) is at %d%%; leaving the food for them", pn, (int)(HpRatio(*me) * 100), lowHuman->num, (int)(HpRatio(*lowHuman) * 100));
+            else LogDiag("ai: P%d hp %d%%; another bot needs the food more", pn, (int)(HpRatio(*me) * 100));
         }
         a.foodWhy = foodWhy;
     }
@@ -823,22 +1153,49 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     const GsRackItem* rack = nullptr; float rackScore = 0;
     if (!gs.rack.present) { a.rackDone = false; a.rackPick = 0; a.rackNoneLogged = false; memset(a.rackTried, 0, sizeof(a.rackTried)); }
     if (a.rackPressAt && me->weapon != a.rackWeaponBefore) {   // the X took a weapon: that's this visit's choice
-        if (me->weapon == a.rackId) Log("ai: P%d took weapon %d from the wall (was %d)", pn, a.rackId, a.rackWeaponBefore);
-        else Log("ai: P%d took weapon %d from the wall (aimed at %d; was %d); keeping it", pn, me->weapon, a.rackId, a.rackWeaponBefore);
+        if (me->weapon == a.rackId) LogDiag("ai: P%d took weapon %d from the wall (was %d)", pn, a.rackId, a.rackWeaponBefore);
+        else LogDiag("ai: P%d took weapon %d from the wall (aimed at %d; was %d); keeping it", pn, me->weapon, a.rackId, a.rackWeaponBefore);
         if (me->weapon >= 0 && me->weapon <= 86) a.rackTried[me->weapon] = true;
         a.rackPressAt = 0; a.rackDone = true; a.rackPick = 0;
     }
-    if (gs.rack.present && gs.enemiesOnScreen == 0 && !a.rackDone) {
+    if (gs.rack.present && gs.enemiesOnScreen == 0 && !a.rackDone && g_Ini.weaponPickup) {
         int curLvl; const float cur = Score(me->weapon, curLvl); const int curNet = NetStats(me->weapon);
         bool taken[87] = {};                          // held by another bot, or another bot's pick
         for (int i = 0; i < 4; ++i)
             if (isBot[i] && &gs.players[i] != me && gs.players[i].present && gs.players[i].weapon >= 0 && gs.players[i].weapon <= 86) taken[gs.players[i].weapon] = true;
         for (int o = 0; o < kBotSlotCount; ++o)
             if (o != slot && g_ai[o].rackPick >= 2 && g_ai[o].rackPick <= 86 && now - g_activeAt[o] < 1000) taken[g_ai[o].rackPick] = true;
-        auto eligible = [&](const GsRackItem& it, int& lvl, float& sc) {
+        // v0.7.0: the wall stays selectable for everyone, so no wait. Each bot takes a DIFFERENT weapon from the
+        // other bots and, if possible, from the human players. Better-or-equal weapons first; if none, the best
+        // distinct one the level allows (fixes maxed-stat bots never taking a weapon from the frog).
+        bool humanWep[87] = {};
+        for (int i = 0; i < 4; ++i)
+            if (!isBot[i] && gs.players[i].present && gs.players[i].weapon >= 2 && gs.players[i].weapon <= 86) humanWep[gs.players[i].weapon] = true;
+        auto base = [&](const GsRackItem& it, int& lvl, float& sc) {
             if (it.locked || it.id < 2 || it.id > 86 || a.rackTried[it.id] || it.id == me->weapon || taken[it.id]) return false;
             sc = Score(it.id, lvl);
-            return lvl > 0 && me->level >= lvl && sc >= cur && NetStats(it.id) >= curNet;
+            return lvl > 0 && me->level >= lvl;
+        };
+        bool dupHeld = false;   // another bot already holds this bot's weapon
+        for (int i = 0; i < 4; ++i)
+            if (isBot[i] && &gs.players[i] != me && gs.players[i].present && gs.players[i].weapon == me->weapon && me->weapon >= 2) dupHeld = true;
+        int relaxed = dupHeld ? -1 : 0;   // -1 unknown, 0 strict (no downgrade), 1 any distinct, 2 any distinct incl. the humans' weapons
+                                          // downgrades only to stop two bots holding the same weapon
+        auto eligible = [&](const GsRackItem& it, int& lvl, float& sc) {
+            if (!base(it, lvl, sc)) return false;
+            if (relaxed < 0) {
+                relaxed = 2;
+                for (int pass = 0; pass < 3 && relaxed == 2; ++pass) {
+                    for (int i = 0; i < gs.rack.n; ++i) { int l2; float s2; const GsRackItem& c = gs.rack.items[i];
+                        if (!base(c, l2, s2)) continue;
+                        if (pass == 0 && s2 >= cur && NetStats(c.id) >= curNet && !humanWep[c.id]) { relaxed = 0; break; }
+                        if (pass == 1 && !humanWep[c.id]) { relaxed = 1; break; }
+                    }
+                }
+            }
+            if (relaxed == 0) return sc >= cur && NetStats(it.id) >= curNet && !humanWep[it.id];
+            if (relaxed == 1) return !humanWep[it.id];
+            return true;
         };
         bool mayGo = g_racker < 0 || g_racker >= kBotSlotCount || g_racker == slot || now - g_activeAt[g_racker] > 1000;
         if (mayGo) {
@@ -851,7 +1208,8 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                 char list[512]; int len = 0, nCand = 0; int weights[kGsMaxRack]; int idx[kGsMaxRack]; int total = 0;
                 for (int i = 0; i < gs.rack.n; ++i) { int lvl; float sc;
                     if (!eligible(gs.rack.items[i], lvl, sc)) continue;
-                    int w = 4 + (int)(sc - cur > 8 ? 8 : sc - cur);            // better weapons a bit likelier
+                    float dw = sc - cur; if (dw > 8) dw = 8; if (dw < -3) dw = -3;   // v0.7.0: never negative (relaxed picks can be downgrades)
+                    int w = 4 + (int)dw;                                          // better weapons a bit likelier
                     idx[nCand] = i; weights[nCand] = w; total += w; ++nCand;
                     if (len < (int)sizeof(list) - 24) len += snprintf(list + len, sizeof(list) - len, " %d(lvl %d, score %.0f)", gs.rack.items[i].id, lvl, sc);
                 }
@@ -860,10 +1218,10 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                     while (r >= weights[k]) r -= weights[k++];
                     rack = &gs.rack.items[idx[k]]; int lvl; rackScore = Score(rack->id, lvl);
                     a.rackPick = rack->id; a.rackNoneLogged = false;
-                    Log("ai: P%d weapon wall: holding %d (score %.0f, lvl %d) | %d choices:%s | picked %d", pn, me->weapon, cur, me->level, nCand, list, rack->id);
+                    LogDiag("ai: P%d weapon wall: holding %d (score %.0f, lvl %d) | %d choices:%s | picked %d", pn, me->weapon, cur, me->level, nCand, list, rack->id);
                 } else if (!a.rackNoneLogged) {
                     a.rackNoneLogged = true;
-                    Log("ai: P%d weapon wall: keeping weapon %d (no other weapon for lvl %d that isn't a downgrade or taken by another bot)", pn, me->weapon, me->level);
+                    LogDiag("ai: P%d weapon wall: keeping weapon %d (no other weapon for lvl %d that isn't a downgrade or taken by another bot)", pn, me->weapon, me->level);
                 }
             }
         }
@@ -892,7 +1250,22 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             // v0.6.3: keep 2 potions on hand (more only when hurt, max 5) and up to 3 bombs (game max 9); only while P1 is
             // in the shop area (so the bots leave with P1)
             if (!human || !human->present || fabsf(human->x - cx) > 650) continue;
-            if (s.item == 9) want = me->potions < 2 || (HpRatio(*me) < 0.5f && me->potions < 5);
+            if (s.item == 9) {   // v0.7.0: buy up to ini max_potions (default 5) when affordable...
+                int cap = g_Ini.maxPotions;
+                want = me->potions < cap;
+                if (want) {      // ...but keep enough gold for a sandwich if a sandwich (beefy ripoff) door is ahead
+                    bool doorAhead = false;
+                    for (int k = 0; k < gs.ripoffCount; ++k) if (gs.ripoffs[k].ready) doorAhead = true;
+                    bool held = false;
+                    for (int k = 0; k < 4; ++k) if (gs.players[k].present && gs.players[k].beefies > 0) held = true;
+                    int sandPrice = 0;
+                    for (int k = 0; k < gs.storeCount; ++k) if (gs.stores[k].item == 11 && gs.stores[k].gold > 0) sandPrice = gs.stores[k].gold;
+                    if (doorAhead && !held && sandPrice > 0 && me->gold - s.gold < sandPrice) {
+                        want = false;
+                        if (now - a.potReserveLogAt > 8000) { a.potReserveLogAt = now; LogDiag("ai: P%d keeps %d gold for a sandwich (sandwich door ahead)", pn, sandPrice); }
+                    }
+                }
+            }
             else if (s.item == 8) want = me->bombs < 3;
             else if (s.item == 11) {   // sandwich (store.item 11, player.beefies; B + equippeditem 11 -> f_GoBeefy). One for the party, after this bot's potion minimum.
                 bool needPot = me->potions < 2 || (HpRatio(*me) < 0.5f && me->potions < 5);
@@ -923,7 +1296,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     if (down) { mode = kRevive; tx = down->x + (me->x < down->x ? -22.f : 22.f); ty = down->y; }
     else if (leashBroken && !(foe && foeD < 90.f * 90.f)) { mode = kRegroup; tx = lead->x; ty = lead->y; }
     else if (food) { mode = kFood; tx = food->x; ty = food->y; }
-    else if (brk && (brk->kind == 7 || brk->kind == 1) && !(foe && fabsf(foe->x - me->x) < 160 && fabsf(foe->y - me->y) < 70)) {
+    else if (brk && (brk->kind == 7 || brk->kind == 1 || brk->kind == 8) && !(foe && fabsf(foe->x - me->x) < 160 && fabsf(foe->y - me->y) < 70)) {
         mode = kBreak;
         { Aim m = AimAt(*brk, true);
           // Stand on the open side (toward P1 / screen centre) so a back-wall corner crate isn't
@@ -933,7 +1306,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
           else if (gs.edgesKnown) side = (gs.edgeL + gs.edgeR) * 0.5f >= m.cx ? 1.f : -1.f;
           tx = m.cx + side * (m.hw + 35.f); ty = brk->y; }
         if (fabsf(brk->x - a.brkX) > 15 || fabsf(brk->y - a.brkY) > 15) { a.brkX = brk->x; a.brkY = brk->y; a.brkSince = now;
-            if (kBreak == a.mode) Log("ai: P%d -> next %s at (%d,%d)", pn, brk->kind == 1 ? "crate" : "statue", (int)brk->x, (int)brk->y); }
+            if (kBreak == a.mode) LogDiag("ai: P%d -> next %s at (%d,%d)", pn, brk->kind == 1 ? "crate" : "statue", (int)brk->x, (int)brk->y); }
     }
     else if (gold && now < a.brkLootUntil && !(foe && fabsf(foe->x - me->x) < 160 && fabsf(foe->y - me->y) < 70)) {
         mode = kGold; tx = gold->x; ty = gold->y;
@@ -956,7 +1329,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                 dodging = true;
                 float mid = (m.yLo + m.yHi) / 2;
                 tx = me->x; ty = me->y < mid ? m.yLo - 45 : m.yHi + 45;
-                if (now - a.dodgeLogAt > 2000) { a.dodgeLogAt = now; Log("ai: P%d dodging the boss's charge (moving %s at %d px/s)", pn, Dir(a.trkVx), (int)fabsf(a.trkVx)); }
+                if (now - a.dodgeLogAt > 2000) { a.dodgeLogAt = now; LogDiag("ai: P%d dodging the boss's charge (moving %s at %d px/s)", pn, Dir(a.trkVx), (int)fabsf(a.trkVx)); }
             }
         } else a.trkAt = 0;
         if (!dodging) {
@@ -989,7 +1362,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         else { Aim m = AimAt(*brk, true); float side = me->x < m.cx ? -1.f : 1.f; tx = m.cx + side * (m.hw + 35.f);
                ty = m.band ? BandY(m, brk->y) : brk->y; }
         if (fabsf(brk->x - a.brkX) > 15 || fabsf(brk->y - a.brkY) > 15) { a.brkX = brk->x; a.brkY = brk->y; a.brkSince = now;
-            if (kBreak == a.mode) Log("ai: P%d -> next %s at (%d,%d)", pn, brk->kind == 2 ? "grass" : "breakable", (int)brk->x, (int)brk->y); }
+            if (kBreak == a.mode) LogDiag("ai: P%d -> next %s at (%d,%d)", pn, brk->kind == 2 ? "grass" : "breakable", (int)brk->x, (int)brk->y); }
     }
     else if (gold) { mode = kGold; tx = gold->x; ty = gold->y; }
     else if (dummy) {
@@ -1031,7 +1404,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         if (pick != cur) {
             if (cur >= 0 && g_fs.owner[cur] == slot) g_fs.owner[cur] = -1;
             a.followSlot = pick; a.betterSince = 0;
-            if (pick >= 0) Log("ai: P%d takes follow slot %d (%d,%d)", pn, pick, (int)sx[pick], (int)sy[pick]);
+            if (pick >= 0) LogDiag("ai: P%d takes follow slot %d (%d,%d)", pn, pick, (int)sx[pick], (int)sy[pick]);
         }
         if (a.followSlot >= 0) { g_fs.owner[a.followSlot] = slot; g_fs.ownAt[a.followSlot] = now; tx = sx[a.followSlot]; ty = sy[a.followSlot]; }
         else { tx = me->x; ty = me->y; }               // nowhere valid: stay put
@@ -1045,17 +1418,17 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         const char* what = claimT->kind == 2 ? "grass" : (claimT->kind == 4 ? "dummy" : (claimT->kind == 7 ? "statue" : (claimT->kind == 1 ? "crate" : "breakable")));
         bool same = g_claimOn[slot] && fabsf(g_claimX[slot] - claimT->x) < 12 && fabsf(g_claimY[slot] - claimT->y) < 12;
         if (mode == kBreak && brkSteal >= 0 && g_claimOn[brkSteal]) {
-            Log("ai: P%d takes over the %s at (%d,%d) from P%d (%d px vs %d px away)", pn, what,
+            LogDiag("ai: P%d takes over the %s at (%d,%d) from P%d (%d px vs %d px away)", pn, what,
                 (int)claimT->x, (int)claimT->y, brkSteal + 2, (int)brkRawD, (int)g_claimD[brkSteal]);
             g_claimOn[brkSteal] = false;
-        } else if (!same) Log("ai: P%d claims the %s at (%d,%d)", pn, what, (int)claimT->x, (int)claimT->y);
+        } else if (!same) LogDiag("ai: P%d claims the %s at (%d,%d)", pn, what, (int)claimT->x, (int)claimT->y);
         g_claimOn[slot] = true; g_claimX[slot] = claimT->x; g_claimY[slot] = claimT->y;
         g_claimD[slot] = mode == kBreak ? brkRawD : fabsf(claimT->x - me->x);
     } else if (g_claimOn[slot]) {
         bool gone = true;
         for (int i = 0; i < gs.breakableCount; ++i) { const GsThing& b = gs.breakables[i];
             if (b.health > 0 && fabsf(g_claimX[slot] - b.x) < 12 && fabsf(g_claimY[slot] - b.y) < 12) { gone = false; break; } }
-        Log("ai: P%d releases the claim at (%d,%d) (%s)", pn, (int)g_claimX[slot], (int)g_claimY[slot], gone ? "cut/broken or gone" : kModeNames[mode]);
+        LogDiag("ai: P%d releases the claim at (%d,%d) (%s)", pn, (int)g_claimX[slot], (int)g_claimY[slot], gone ? "cut/broken or gone" : kModeNames[mode]);
         g_claimOn[slot] = false;
     }
     if (mode != kShop) { a.buying = false; a.shopPressAt = 0; }
@@ -1069,25 +1442,25 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         a.mode = mode; a.modeSince = now; a.stuckJumps = 0; a.progAt = now; a.progX = me->x; a.progY = me->y; a.pickTries = 0;
         if (now - a.modeLogAt > 400) {
             a.modeLogAt = now;
-            if (mode == kFight) Log("ai: P%d -> fight enemy at (%d,%d) hp %d, %d px away%s (hit box x %d +-%d%s)", pn, (int)foe->x, (int)foe->y, (int)foe->health,
+            if (mode == kFight) LogDiag("ai: P%d -> fight enemy at (%d,%d) hp %d, %d px away%s (hit box x %d +-%d%s)", pn, (int)foe->x, (int)foe->y, (int)foe->health,
                                     (int)sqrtf(foeD), foe->boss ? " [boss]" : "", (int)AimAt(*foe, false).cx, (int)AimAt(*foe, false).hw, AimAt(*foe, false).band ? ", depth band" : "");
-            else if (mode == kWeapon) Log("ai: P%d -> weapon %d at (%d,%d) (score %.0f beats current %d)", pn, wep->weaponType, (int)wep->x, (int)wep->y, wepScore, me->weapon);
-            else if (mode == kBreak) Log("ai: P%d -> %s at (%d,%d)", pn, brk->kind == 2 ? "grass" : (brk->kind == 7 ? "statue" : (brk->kind == 1 ? "crate" : "breakable")), (int)brk->x, (int)brk->y);
-            else if (mode == kRack) Log("ai: P%d -> weapon wall: weapon %d (score %.0f, current weapon %d, lvl %d)", pn, rack->id, rackScore, me->weapon, me->level);
-            else if (mode == kGold) Log("ai: P%d -> gold (type %d) at (%d,%d)", pn, gold->kind, (int)gold->x, (int)gold->y);
-            else if (mode == kRevive) Log("ai: P%d -> revive P%d at (%d,%d) (nearest free bot; one bot per body)", pn, down->num, (int)down->x, (int)down->y);
-            else if (mode == kGate && gate->kind == 5) Log("ai: P%d -> boss chest at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
-            else if (mode == kGate && gate->kind == 6) Log("ai: P%d -> small chest at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
-            else if (mode == kGate) Log("ai: P%d -> gate at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
-            else if (mode == kDummy) Log("ai: P%d goes to hit the dummy at (%d,%d) (%d hits, then rejoins)", pn, (int)dummy->x, (int)dummy->y, a.dummyHitsWant);
-            else if (mode == kBow) Log("ai: P%d -> bow pickup at (%d,%d) (no bow yet; claimed)", pn, (int)bowPk->x, (int)bowPk->y);
-            else if (mode == kShop) Log("ai: P%d -> shop %d: item %d for %d gold (has %d gold, hp %d%%, weapon %d)", pn, shop->num, shop->item, shop->gold, me->gold, (int)(HpRatio(*me) * 100), me->weapon);
-            else Log("ai: P%d -> %s", pn, kModeNames[mode]);
+            else if (mode == kWeapon) LogDiag("ai: P%d -> weapon %d at (%d,%d) (score %.0f beats current %d)", pn, wep->weaponType, (int)wep->x, (int)wep->y, wepScore, me->weapon);
+            else if (mode == kBreak) LogDiag("ai: P%d -> %s at (%d,%d)", pn, brk->kind == 2 ? "grass" : (brk->kind == 7 ? "statue" : (brk->kind == 1 ? "crate" : "breakable")), (int)brk->x, (int)brk->y);
+            else if (mode == kRack) LogDiag("ai: P%d -> weapon wall: weapon %d (score %.0f, current weapon %d, lvl %d)", pn, rack->id, rackScore, me->weapon, me->level);
+            else if (mode == kGold) LogDiag("ai: P%d -> gold (type %d) at (%d,%d)", pn, gold->kind, (int)gold->x, (int)gold->y);
+            else if (mode == kRevive) LogDiag("ai: P%d -> revive P%d at (%d,%d) (nearest free bot; one bot per body)", pn, down->num, (int)down->x, (int)down->y);
+            else if (mode == kGate && gate->kind == 5) LogDiag("ai: P%d -> boss chest at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
+            else if (mode == kGate && gate->kind == 6) LogDiag("ai: P%d -> small chest at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
+            else if (mode == kGate) LogDiag("ai: P%d -> gate at (%d,%d) hp %d", pn, (int)gate->x, (int)gate->y, (int)gate->health);
+            else if (mode == kDummy) LogDiag("ai: P%d goes to hit the dummy at (%d,%d) (%d hits, then rejoins)", pn, (int)dummy->x, (int)dummy->y, a.dummyHitsWant);
+            else if (mode == kBow) LogDiag("ai: P%d -> bow pickup at (%d,%d) (no bow yet; claimed)", pn, (int)bowPk->x, (int)bowPk->y);
+            else if (mode == kShop) LogDiag("ai: P%d -> shop %d: item %d for %d gold (has %d gold, hp %d%%, weapon %d)", pn, shop->num, shop->item, shop->gold, me->gold, (int)(HpRatio(*me) * 100), me->weapon);
+            else LogDiag("ai: P%d -> %s", pn, kModeNames[mode]);
         }
     }
     if (now - a.logAt > 2000) {
         a.logAt = now;
-        Log("ai: P%d %s | me (%d,%d) h %d hp %d/%d mp %d/%d lvl %d weapon %d gold %d item %d | leader %s (%d,%d) | enemies %d on screen, nearest %d px | breakables %d on screen (grass %d/%d) | goal (%d,%d) | edges %d..%d%s",
+        LogDiag("ai: P%d %s | me (%d,%d) h %d hp %d/%d mp %d/%d lvl %d weapon %d gold %d item %d | leader %s (%d,%d) | enemies %d on screen, nearest %d px | breakables %d on screen (grass %d/%d) | goal (%d,%d) | edges %d..%d%s",
             pn, kModeNames[mode], (int)me->x, (int)me->y, (int)me->bodyY, (int)me->health, (int)me->healthMax, (int)me->magic,
             (int)me->magicMax, me->level, me->weapon, me->gold, me->equipped, lead ? "found" : "none", lead ? (int)lead->x : 0, lead ? (int)lead->y : 0,
             gs.enemiesOnScreen, foe ? (int)sqrtf(foeD) : -1, gs.breakablesOnScreen, gs.grassOnScreen, gs.grassCount, (int)tx, (int)ty,
@@ -1103,7 +1476,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     // otherwise (or when either is unknown) the v0.6.0 magic rules stay exactly as they were.
     const bool magicFav = me->magicPow > 0 && me->punchPow > 0 && me->magicPow > me->punchPow;
     if (magicFav != a.magicFavLogged) { a.magicFavLogged = magicFav;
-        Log("ai: P%d magic %s (magic power %d vs weapon hit %d)", pn, magicFav ? "beats its weapon: casting more often" : "doesn't beat its weapon: normal casting", me->magicPow, me->punchPow); }
+        LogDiag("ai: P%d magic %s (magic power %d vs weapon hit %d)", pn, magicFav ? "beats its weapon: casting more often" : "doesn't beat its weapon: normal casting", me->magicPow, me->punchPow); }
     auto noteCast = [&](DWORD lo, DWORD hi) { if (magicFav) { lo = lo * 6 / 10; hi = hi * 6 / 10; } g_lastCastAt = now; a.nextCast = now + lo + Rand(a) % (hi - lo + 1); };
 
     // ---- act at the goal
@@ -1139,12 +1512,12 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (magicReady && now >= a.magicRollAt) {
                 a.magicRollAt = now + 1000;
                 bool go = false; DWORD lo = 0, hi = 0;
-                if (cluster >= 3) { go = true; lo = 3000; hi = 3600; }
-                else if (cluster == 2 && Chance(a, magicFav ? 60 : 35)) { go = true; lo = 4000; hi = 6000; }
-                else if (cluster <= 1 && me->magicMax > 0 && me->magic >= me->magicMax * (magicFav ? 0.35f : 0.5f) && Chance(a, magicFav ? 25 : 8)) { go = true; lo = 8000; hi = 10000; }
+                if (cluster >= 3 && Chance(a, IniPct(true))) { go = true; lo = 3000; hi = 3600; }
+                else if (cluster == 2 && Chance(a, IniPct(magicFav ? 60 : 35))) { go = true; lo = 4000; hi = 6000; }
+                else if (cluster <= 1 && me->magicMax > 0 && me->magic >= me->magicMax * (magicFav ? 0.35f : 0.5f) && Chance(a, IniPct(magicFav ? 25 : 8))) { go = true; lo = 8000; hi = 10000; }
                 if (go) {
                     noteCast(lo, hi);
-                    Log("ai: P%d magic splash (%d enemies bunched, mp %d; next cast in %d s)", pn, cluster, (int)me->magic, (int)((a.nextCast - now) / 1000));
+                    LogDiag("ai: P%d magic splash (%d enemies bunched, mp %d; next cast in %d s)", pn, cluster, (int)me->magic, (int)((a.nextCast - now) / 1000));
                     Step s[] = { { 0, 0, 255, 0, 0, 120 }, { kPadY, 0, 255, 0, 0, 150 }, { 0, 0, 0, 0, 0, 400 } };
                     return tap(s, 3);
                 }
@@ -1161,7 +1534,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                     int dir;
                     if (gs.parade && gs.paradeTroll) dir = gs.paradeTrollX >= me->x ? 1 : -1;
                     else dir = Chance(a, 50) ? (fx > 0 ? 1 : -1) : (fx > 0 ? -1 : 1);
-                    Log("ai: P%d throws the enemy at (%d,%d) %s", pn, (int)foe->x, (int)foe->y, dir * fx > 0 ? "forward" : "backward");
+                    LogDiag("ai: P%d throws the enemy at (%d,%d) %s", pn, (int)foe->x, (int)foe->y, dir * fx > 0 ? "forward" : "backward");
                     Step s[] = { { kPadY, 0, 0, (SHORT)(dir * 32000), 0, 110 }, { 0, 0, 0, (SHORT)(dir * 32000), 0, 300 }, { 0, 0, 0, 0, 0, 300 } };
                     return tap(s, 3);
                 }
@@ -1169,7 +1542,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             }
             if (me->airSpin != 0 && now >= a.nextJumpAtk && Chance(a, 12)) {   // A,A air spin
                 a.nextJumpAtk = now + 3000;
-                if (now - a.airSpinLogAt > 5000) { a.airSpinLogAt = now; Log("ai: P%d air spin (A, A)", pn); }
+                if (now - a.airSpinLogAt > 5000) { a.airSpinLogAt = now; LogDiag("ai: P%d air spin (A, A)", pn); }
                 Step s[] = { { kPadA, 0, 0, 0, 0, 110 }, { 0, 0, 0, 0, 0, 250 }, { kPadA, 0, 0, 0, 0, 100 }, { 0, 0, 0, 0, 0, 500 } };
                 return tap(s, 4);
             }
@@ -1180,7 +1553,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                 return tap(s, 6);
             }
             if (me->level >= 8 && Chance(a, 35)) {
-                if (now - a.comboLogAt > 4000) { a.comboLogAt = now; Log("ai: P%d uppercut juggle (lvl %d)", pn, me->level); }
+                if (now - a.comboLogAt > 4000) { a.comboLogAt = now; LogDiag("ai: P%d uppercut juggle (lvl %d)", pn, me->level); }
                 Step s[] = { { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 100 }, { kPadY, 0, 0, 0, 0, 90 }, { 0, 0, 0, 0, 0, 180 },
                              { kPadA, 0, 0, 0, 0, 110 }, { 0, 0, 0, 0, 0, 120 }, { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 100 },
                              { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 350 } };
@@ -1200,12 +1573,12 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (me->bow && now >= a.nextArrow && !me->beefy) {
                 if (me->equipped == 1) {
                     a.nextArrow = now + 1000 + Rand(a) % 500;
-                    if (now - a.arrowLogAt > 3000) { a.arrowLogAt = now; Log("ai: P%d shoots arrows (B) at enemy %d px %s", pn, (int)fabsf(fx), Dir(fx)); }
+                    if (now - a.arrowLogAt > 3000) { a.arrowLogAt = now; LogDiag("ai: P%d shoots arrows (B) at enemy %d px %s", pn, (int)fabsf(fx), Dir(fx)); }
                     Step s[] = { { kPadB, 0, 0, 0, 0, 90 }, { 0, 0, 0, 0, 0, 200 } };
                     return tap(s, 2);
                 } else if (now >= a.nextCycle && a.cycleTries < 6) {
                     a.nextCycle = now + 600; ++a.cycleTries;
-                    Log("ai: P%d switching item with RB to the bow (item now %d)", pn, me->equipped);
+                    LogDiag("ai: P%d switching item with RB to the bow (item now %d)", pn, me->equipped);
                     Step s[] = { { kPadRB, 0, 0, 0, 0, 90 }, { 0, 0, 0, 0, 0, 120 } };
                     return tap(s, 2);
                 }
@@ -1213,11 +1586,11 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (magicReady && now >= a.magicRollAt) {
                 a.magicRollAt = now + 1000;
                 bool go = false; DWORD lo = 0, hi = 0;
-                if (lined >= 2) { go = true; lo = 4000; hi = 6000; }
-                else if (me->magicMax > 0 && me->magic >= me->magicMax * (magicFav ? 0.35f : 0.5f) && Chance(a, magicFav ? 45 : 25)) { go = true; lo = 8000; hi = 10000; }
+                if (lined >= 2 && Chance(a, IniPct(true))) { go = true; lo = 4000; hi = 6000; }
+                else if (me->magicMax > 0 && me->magic >= me->magicMax * (magicFav ? 0.35f : 0.5f) && Chance(a, IniPct(magicFav ? 45 : 25))) { go = true; lo = 8000; hi = 10000; }
                 if (go) {
                     noteCast(lo, hi);
-                    Log("ai: P%d magic projectile at enemy %d px %s (%d lined up, mp %d; next cast in %d s)", pn, (int)fabsf(fx), Dir(fx), lined, (int)me->magic, (int)((a.nextCast - now) / 1000));
+                    LogDiag("ai: P%d magic projectile at enemy %d px %s (%d lined up, mp %d; next cast in %d s)", pn, (int)fabsf(fx), Dir(fx), lined, (int)me->magic, (int)((a.nextCast - now) / 1000));
                     Step s[] = { { 0, 0, 255, 0, 0, 120 }, { kPadB, 0, 255, 0, 0, 130 }, { 0, 0, 0, 0, 0, 250 } };
                     return tap(s, 3);
                 }
@@ -1233,17 +1606,17 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     } else if (mode == kWeapon) {
         if (fabsf(dx) < 25 && fabsf(dy) < 12) {
             if (++a.pickTries > 3) {
-                Log("ai: P%d couldn't pick up weapon %d; ignoring it", pn, wep->weaponType);
+                LogDiag("ai: P%d couldn't pick up weapon %d; ignoring it", pn, wep->weaponType);
                 Blacklist(a, wep->x, wep->y, now, 30000);
                 return out;
             }
-            Log("ai: P%d picking up weapon %d (try %d)", pn, wep->weaponType, a.pickTries);
+            LogDiag("ai: P%d picking up weapon %d (try %d)", pn, wep->weaponType, a.pickTries);
             Step s[] = { { kPadX, 0, 0, 0, 0, 350 }, { 0, 0, 0, 0, 0, 300 } };
             return tap(s, 2);
         }
     } else if (mode == kBow) {
         if (now - a.modeSince > 6000 && fabsf(dx) < 40 && fabsf(dy) < 25) {
-            Log("ai: P%d couldn't get the bow at (%d,%d); ignoring it", pn, (int)bowPk->x, (int)bowPk->y);
+            LogDiag("ai: P%d couldn't get the bow at (%d,%d); ignoring it", pn, (int)bowPk->x, (int)bowPk->y);
             Blacklist(a, bowPk->x, bowPk->y, now, 20000); a.modeSince = now;
         }
     } else if (mode == kRack) {
@@ -1251,17 +1624,17 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         if (a.rackPressAt && now - a.rackPressAt > 700) {          // did the X take it?
             a.rackPressAt = 0;
             if (me->weapon != a.rackWeaponBefore) {
-                Log("ai: P%d took weapon %d from the wall (aimed at %d; was %d)", pn, me->weapon, rack->id, a.rackWeaponBefore);
+                LogDiag("ai: P%d took weapon %d from the wall (aimed at %d; was %d)", pn, me->weapon, rack->id, a.rackWeaponBefore);
                 if (me->weapon >= 0 && me->weapon <= 86) a.rackTried[me->weapon] = true;
                 a.rackDone = true; a.rackPick = 0;
             } else if (++a.rackTries >= 2) {
-                Log("ai: P%d couldn't take weapon %d from the wall (still %d); skipping it", pn, rack->id, me->weapon);
+                LogDiag("ai: P%d couldn't take weapon %d from the wall (still %d); skipping it", pn, rack->id, me->weapon);
                 a.rackTried[rack->id] = true; a.rackPick = 0;
             }
             return out;
         }
         if (now - a.rackSince > 12000) {
-            Log("ai: P%d gave up reaching weapon %d on the wall", pn, rack->id);
+            LogDiag("ai: P%d gave up reaching weapon %d on the wall", pn, rack->id);
             a.rackTried[rack->id] = true; a.rackPick = 0; return out;
         }
         float gap = 60.f;
@@ -1279,7 +1652,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             }
             a.rackSettle = 0;
             a.rackPressAt = now; a.rackWeaponBefore = me->weapon;
-            Log("ai: P%d pressing X at weapon %d on the wall (try %d)", pn, rack->id, a.rackTries + 1);
+            LogDiag("ai: P%d pressing X at weapon %d on the wall (try %d)", pn, rack->id, a.rackTries + 1);
             Step s[] = { { kPadX, 0, 0, 0, 0, 120 }, { 0, 0, 0, 0, 0, 600 } };
             return tap(s, 2);
         }
@@ -1292,10 +1665,10 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (now - a.shopPressAt < 900) return out;
             a.shopPressAt = 0; a.buying = false;
             if (me->gold < a.shopGoldBefore) {
-                Log("ai: P%d bought item %d at shop %d for %d gold (gold %d -> %d)", pn, s0.item, s0.num, s0.gold, a.shopGoldBefore, me->gold);
+                LogDiag("ai: P%d bought item %d at shop %d for %d gold (gold %d -> %d)", pn, s0.item, s0.num, s0.gold, a.shopGoldBefore, me->gold);
                 a.shopDone[s0.num] = true;
             } else if (++a.shopTries >= 2) {
-                Log("ai: P%d couldn't buy item %d at shop %d (gold still %d); giving up on it", pn, s0.item, s0.num, me->gold);
+                LogDiag("ai: P%d couldn't buy item %d at shop %d (gold still %d); giving up on it", pn, s0.item, s0.num, me->gold);
                 a.shopDone[s0.num] = true;
             }
             return out;
@@ -1305,12 +1678,12 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             if (!a.shopArriveAt) a.shopArriveAt = now;
             if (s0.mode == 3 && s0.locked == me->num) {
                 a.shopPressAt = now; a.shopGoldBefore = me->gold; a.buying = true;
-                Log("ai: P%d buying item %d at shop %d (X; %d gold, price %d)", pn, s0.item, s0.num, me->gold, s0.gold);
+                LogDiag("ai: P%d buying item %d at shop %d (X; %d gold, price %d)", pn, s0.item, s0.num, me->gold, s0.gold);
                 Step s[] = { { kPadX, 0, 0, 0, 0, 120 }, { 0, 0, 0, 0, 0, 300 } };
                 return tap(s, 2);
             }
             if (now - a.shopArriveAt > 2500) {
-                Log("ai: P%d shop %d never opened for it (mode %d, locked by %d); skipping", pn, s0.num, s0.mode, s0.locked);
+                LogDiag("ai: P%d shop %d never opened for it (mode %d, locked by %d); skipping", pn, s0.num, s0.mode, s0.locked);
                 a.shopDone[s0.num] = true;
             }
             return out;
@@ -1335,7 +1708,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             int pat = (int)(Rand(a) % (chest ? 3 : 4));          // the boss chest: X combos and jump + Y/X spam only
             if (pat == 3 && !magicReady) pat = 2;
             static const char* kPat[] = { "jump + Y spam", "jump + X spam", "X combo", "magic splash" };
-            if (now - a.gateLogAt > 3000) { a.gateLogAt = now; Log("ai: P%d attacks the %s at (%d,%d) hp %d (%s)", pn, gate->kind == 5 ? "BOSS CHEST" : (chest ? "small chest" : "gate"), (int)gate->x, (int)gate->y, (int)gate->health, kPat[pat]); }
+            if (now - a.gateLogAt > 3000) { a.gateLogAt = now; LogDiag("ai: P%d attacks the %s at (%d,%d) hp %d (%s)", pn, gate->kind == 5 ? "BOSS CHEST" : (chest ? "small chest" : "gate"), (int)gate->x, (int)gate->y, (int)gate->health, kPat[pat]); }
             Step s[kQMax]; int n = 0;
             if (pat == 0 || pat == 1) {
                 WORD b = pat == 0 ? kPadY : kPadX; int reps = pat == 0 ? 6 : 8;
@@ -1357,7 +1730,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             for (auto& q : a.dm) if (q.seq == gs.entrySeq && fabsf(q.x - dummy->x) < 20 && fabsf(q.y - dummy->y) < 20) mm = &q;
             if (!mm) { mm = &a.dm[0]; for (auto& q : a.dm) if (q.seq != gs.entrySeq || q.until < mm->until) mm = &q; *mm = DummyMem(); mm->seq = gs.entrySeq; mm->x = dummy->x; mm->y = dummy->y; }
             mm->until = now + 20000; ++mm->visits;
-            Log("ai: P%d done with the dummy at (%d,%d) after %d hits%s; rejoining", pn, (int)dummy->x, (int)dummy->y, a.dummyHits, farP1 ? " (P1 moved on)" : "");
+            LogDiag("ai: P%d done with the dummy at (%d,%d) after %d hits%s; rejoining", pn, (int)dummy->x, (int)dummy->y, a.dummyHits, farP1 ? " (P1 moved on)" : "");
             g_claimOn[slot] = false; a.dummyHits = 0;
             return out;
         }
@@ -1385,7 +1758,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
             int want = bx > 0 ? 1 : -1;
             if (turnTo(want)) { Step s[] = { { 0, 0, 0, (SHORT)(want * 32000), 0, 70 } }; return tap(s, 1); }
             if (now - a.brkSince > (grass ? 6000u : 12000u)) {
-                Log("ai: P%d giving up on a %s at (%d,%d)", pn, grass ? "grass tuft" : "breakable", (int)brk->x, (int)brk->y);
+                LogDiag("ai: P%d giving up on a %s at (%d,%d)", pn, grass ? "grass tuft" : "breakable", (int)brk->x, (int)brk->y);
                 Blacklist(a, brk->x, brk->y, now, 20000); return out; }
             Step s[] = { { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 120 }, { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 250 } };
             return tap(s, 4);
@@ -1393,7 +1766,7 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     }
 
     if ((mode == kFood || mode == kGold) && now - a.modeSince > 6000 && fabsf(dx) < 40 && fabsf(dy) < 25) {
-        Log("ai: P%d couldn't collect the %s at (%d,%d); ignoring it", pn, kModeNames[mode], (int)tx, (int)ty);
+        LogDiag("ai: P%d couldn't collect the %s at (%d,%d); ignoring it", pn, kModeNames[mode], (int)tx, (int)ty);
         Blacklist(a, tx, ty, now, 15000); a.modeSince = now;
     }
 walk:
@@ -1405,10 +1778,10 @@ walk:
     // against an edge (and look like being stuck). Hold still until the camera catches up.
     if (!gs.parade && gs.edgesKnown && lead && (lead->x < gs.edgeL - 10 || lead->x > gs.edgeR + 10)) {
         a.progAt = now; a.progX = me->x; a.progY = me->y; a.blkSx = 0; a.stuckJumps = 0; a.jumpCheckAt = 0; a.failedJumps = 0;
-        if (!a.panHold) { a.panHold = true; Log("ai: P%d: P1 is outside the screen edges (%d..%d, P1 at %d; camera pan?); holding still", pn, (int)gs.edgeL, (int)gs.edgeR, (int)lead->x); }
+        if (!a.panHold) { a.panHold = true; LogDiag("ai: P%d: P1 is outside the screen edges (%d..%d, P1 at %d; camera pan?); holding still", pn, (int)gs.edgeL, (int)gs.edgeR, (int)lead->x); }
         return out;
     }
-    if (a.panHold) { a.panHold = false; Log("ai: P%d: P1 is back inside the screen edges; moving again", pn); }
+    if (a.panHold) { a.panHold = false; LogDiag("ai: P%d: P1 is back inside the screen edges; moving again", pn); }
     if (fabsf(dx) > 10) out.lx = sx;
     if (dy > 6) out.ly = -32000; else if (dy < -6) out.ly = 32000;     // stick up = toward the back (smaller y)
     if (a.tableCommitUntil > now && a.tableDir && out.lx && (out.lx > 0 ? 1 : -1) != a.tableDir && fabsf(dx) > 30)
@@ -1432,7 +1805,7 @@ walk:
         if (TableAhead(gs, me->x, me->y, lx, ly)) {
             a.nextTableJump = now + 900; a.tableCommitUntil = now + 1500; a.tableDir = jx > 0 ? 1 : (jx < 0 ? -1 : 0);
             bool spin = me->airSpin != 0 && Chance(a, 50);
-            Log("ai: P%d table ahead going %s; jumping early%s", pn, jx ? Dir(jx) : (jy > 0 ? "up" : "down"), spin ? " (air spin)" : "");
+            LogDiag("ai: P%d table ahead going %s; jumping early%s", pn, jx ? Dir(jx) : (jy > 0 ? "up" : "down"), spin ? " (air spin)" : "");
             if (spin) { Step s[] = { { kPadA, 0, 0, jx, jy, 110 }, { 0, 0, 0, jx, jy, 250 }, { kPadA, 0, 0, jx, jy, 100 }, { 0, 0, 0, jx, jy, 400 } }; return tap(s, 4); }
             Step s[] = { { kPadA, 0, 0, jx, jy, 250 }, { 0, 0, 0, jx, jy, 300 } };
             return tap(s, 2);
@@ -1448,10 +1821,10 @@ walk:
                 a.blkAt = now; a.blkX = me->x;
                 if (atEdge && lead) {
                     a.edgeBackUntil = now + 600;
-                    if (now - a.edgeLogAt > 3000) { a.edgeLogAt = now; Log("ai: P%d at the screen edge going %s; stepping back toward P1", pn, Dir((float)cs)); }
+                    if (now - a.edgeLogAt > 3000) { a.edgeLogAt = now; LogDiag("ai: P%d at the screen edge going %s; stepping back toward P1", pn, Dir((float)cs)); }
                 } else if (gs.segCount) {
                     a.nextTableJump = now + 900; a.tableCommitUntil = now + 1500; a.tableDir = cs;
-                    Log("ai: P%d blocked going %s; jumping", pn, Dir((float)cs));
+                    LogDiag("ai: P%d blocked going %s; jumping", pn, Dir((float)cs));
                     Step s[] = { { kPadA, 0, 0, jx, jy, 250 }, { 0, 0, 0, jx, jy, 300 } };
                     return tap(s, 2);
                 }
@@ -1507,6 +1880,26 @@ static bool BombCanReach(const GsThing& e) {
     return false;
 }
 
+// v0.7.2 boomerang gate. The boomerang flies along the ground plane, so it can't touch a flier or anything above the thrower:
+// skip enemies that fly, are airborne (bodyY < -12) or stand above the bot's own height by more than a small tolerance.
+static bool BoomTargetOkI(const GsThing& e, const GsPlayer& me) {
+    if (e.health <= 0 || !e.onScreen) return false;
+    if (e.flying) return false;
+    if (e.bodyY < -12.f) return false;                    // airborne (bodyY < 0 = above its ground)
+    if (e.bodyY < me.bodyY - 12.f) return false;          // higher than the thrower
+    return true;
+}
+// Any flier / airborne enemy near the bot makes the whole boomerang a bad idea (it would be thrown into the air or wasted).
+static bool BoomAirNearI(const GameSnapshot& gs, const GsPlayer& me) {
+    for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
+        if (e.health <= 0 || !e.onScreen) continue;
+        if ((e.flying || e.bodyY < -12.f) && fabsf(e.x - me.x) < 520) return true; }
+    return false;
+}
+#define kItemHoldMs ((ULONGLONG)(g_Ini.itemWait * 1000.f))   // castlebots.ini item_wait_seconds (default 3)   // after an optional combat item (boomerang/bomb): no other optional switch for this long.
+                                              // Needed uses (shovel at dig spots, horn at the mud / temple door, potions) ignore it.
+extern "C" bool cb_DigBusy(int slot);   // shovel dig in progress (walk, cycle, dig, cycle back)
+
 struct Ov {
     // deer chase
     ULONGLONG aDownAt = 0, aUpAt = 0, aLastPress = 0, mirrorAt = 0, chaseLogAt = 0; bool leadJumpPrev = false, chaseOn = false;
@@ -1522,6 +1915,8 @@ struct Ov {
     unsigned rng = 0x2545F491u;
     // v0.6.3 post layer: bat escape, potions, river rafts and rocks
     ULONGLONG batAt = 0, batLogAt = 0;
+    ULONGLONG hornNext = 0, boomNext = 0;   // v0.7.0
+    ULONGLONG itemNext = 0, itemLogAt = 0, bowFixAt = 0, bowHoldUntil = 0; int bowTries = 0; ULONGLONG bowTapAt = 0;   // v0.7.2 item-switch cooldown / back to the bow
     int pot = 0, potPrev = 0, potPresses = 0, potCount = 0, potItem = 9; ULONGLONG bombNext = 0; ULONGLONG potAt = 0, potNext = 0, potLogAt = 0;
     int catPrevMode = -1, catState = -1; ULONGLONG bearUntil = 0, catSeen = 0, catLogAt = 0, chargeLogAt = 0;
     DWORD raftP = 0; ULONGLONG raftSince = 0, raftPressAt = 0, raftNoSeek = 0; int raftTries = 0; ULONGLONG rockLogAt = 0, rockJumpAt = 0;
@@ -1603,7 +1998,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
 
     // ======== deer chase (22.h): riding is forced, A = the deer's jump
     const bool chase = gs.autoRun || (gs.level == 22 && me.horsePtr && (gs.logs[0].present || gs.logs[1].present || gs.logs[2].present));
-    if (chase != o.chaseOn) { o.chaseOn = chase; Log("ai: P%d deer chase %s", pn, chase ? "ON: A = deer jump (bot jumps the logs and with P1)" : "over"); }
+    if (chase != o.chaseOn) { o.chaseOn = chase; LogDiag("ai: P%d deer chase %s", pn, chase ? "ON: A = deer jump (bot jumps the logs and with P1)" : "over"); }
     if (chase) {
         out.buttons &= (WORD)~kPadA;                          // the brain's stuck/table jumps would be deer jumps here
         float py = me.y;
@@ -1640,8 +2035,8 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
         if (want && !holding && !me.jumping && me.horsePtr && now - o.aLastPress >= 550 && now - o.aUpAt >= 30) {
             o.aDownAt = now; o.aLastPress = now; holding = true;
             if (now - o.chaseLogAt > 800) { o.chaseLogAt = now;
-                bool bnd; if (whyLog >= 0) Log("ai: P%d deer jump (log%d %d px ahead, %d px/s)", pn, whyLog + 1, (int)(LogEdge(gs.logs[whyLog], py, bnd) - me.x), (int)o.lgV[whyLog]);
-                else Log("ai: P%d deer jump (%s)", pn, why); }
+                bool bnd; if (whyLog >= 0) LogDiag("ai: P%d deer jump (log%d %d px ahead, %d px/s)", pn, whyLog + 1, (int)(LogEdge(gs.logs[whyLog], py, bnd) - me.x), (int)o.lgV[whyLog]);
+                else LogDiag("ai: P%d deer jump (%s)", pn, why); }
         }
         if (holding) out.buttons |= kPadA; else if (o.aDownAt) { o.aDownAt = 0; o.aUpAt = now; }
         if (steer) out.ly = fabsf(py - steerY) > 3 ? (SHORT)(py > steerY ? 32000 : -32000) : 0;   // full or nothing: no half-stick jitter          // stick up (ly > 0) = smaller y
@@ -1673,7 +2068,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
         if (o.rideP != me.horsePtr) {
             o.rideP = me.horsePtr; o.rideSince = now; o.rideUntil = now + 20000 + ORand(o) % 20001; o.seek = 0; o.dismountAt = 0; o.dismountTries = 0;
             o.stX = me.x; o.stY = me.y; o.stAt = now;
-            Log("ai: P%d is riding (mount type %d); will get off in %d s or at a gate/door", pn, me.horseType, (int)((o.rideUntil - now) / 1000));
+            LogDiag("ai: P%d is riding (mount type %d); will get off in %d s or at a gate/door", pn, me.horseType, (int)((o.rideUntil - now) / 1000));
         }
         o.sprDir = 0;
         bool ownA = o.dismountAt && now < o.dismountAt + (o.dismountTries > 1 ? 160 : 120);
@@ -1688,7 +2083,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
                 if (!e.onScreen || e.health <= 0 || fabsf(e.y - me.y) > 16) continue;
                 float d = (e.x - me.x) * (me.facing ? me.facing : 1);
-                if (d > 120 && d < 600) { out.buttons |= kPadB; o.nextArrow = now + 2000 + ORand(o) % 1500; Log("ai: P%d shoots an arrow from the saddle", pn); break; } }
+                if (d > 120 && d < 600) { out.buttons |= kPadB; o.nextArrow = now + 2000 + ORand(o) % 1500; LogDiag("ai: P%d shoots an arrow from the saddle", pn); break; } }
         }
         // stuck check
         bool stick = abs(out.lx) > 8000 || abs(out.ly) > 8000;
@@ -1704,11 +2099,11 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             static const char* kWhy[] = { "", "ride time is up", "stuck", "has a gate/shop/weapon to deal with", "a door is near", "has to revive", "this stage: stay off mounts (a catapult can't launch a rider)" };
             if (++o.dismountTries > 3) {      // A did nothing 3 times: player.horse must be stale (not cleared); stop acting mounted
                 o.staleP = me.horsePtr; o.rideP = 0;
-                Log("ai: P%d still reads as riding after 3 get-off presses: ignoring player.horse until it changes", pn);
+                LogDiag("ai: P%d still reads as riding after 3 get-off presses: ignoring player.horse until it changes", pn);
                 return out;
             }
             o.dismountAt = now; ownA = true; o.dismountWhy = why;
-            Log("ai: P%d gets off the mount (%s)", pn, kWhy[why]);
+            LogDiag("ai: P%d gets off the mount (%s)", pn, kWhy[why]);
         }
         if (ownA) {   // first try one A; later tries A, A (a single press didn't always get a rider off in the v0.6.2 run)
             ULONGLONG e = now - o.dismountAt;
@@ -1717,7 +2112,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
         }
         return out;
     }
-    if (o.rideP) { o.rideP = 0; o.noSeekUntil = now + 30000 + ORand(o) % 30001; Log("ai: P%d is off the mount (no new mount for %d s)", pn, (int)((o.noSeekUntil - now) / 1000)); }
+    if (o.rideP) { o.rideP = 0; o.noSeekUntil = now + 30000 + ORand(o) % 30001; LogDiag("ai: P%d is off the mount (no new mount for %d s)", pn, (int)((o.noSeekUntil - now) / 1000)); }
     o.xPrev = false;
 
     const bool calm = a.qn == 0 && (a.mode == kFollow || a.mode == kIdle || a.mode == kGold) && g_door[slot].released;
@@ -1737,7 +2132,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             bool f = false; for (int i = 0; i < gs.animalCount; ++i) if (fabsf(gs.animals[i].x - o.skX) < 30 && fabsf(gs.animals[i].y - o.skY) < 20) { f = true; o.skX = gs.animals[i].x; o.skY = gs.animals[i].y; }
             if (!f || me.hasPet || humanNoPet) still = false;
         }
-        if (now - o.skSince > 8000 || o.skTries >= 3) { OvBlackAdd(o, o.skX, o.skY, now, 30000); Log("ai: P%d gives up on the %s", pn, o.seek == 1 ? "mount" : "animal orb"); still = false; }
+        if (now - o.skSince > 8000 || o.skTries >= 3) { OvBlackAdd(o, o.skX, o.skY, now, 30000); LogDiag("ai: P%d gives up on the %s", pn, o.seek == 1 ? "mount" : "animal orb"); still = false; }
         if (!still) { o.seek = 0; g_mountClaim[slot] = 0; }
         else {
             if (o.seek == 1) { g_mountClaim[slot] = o.skPtr; g_mountClaimAt[slot] = now; }
@@ -1770,7 +2165,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             if (best) { o.seek = 1; o.skPtr = best->ptr; o.skX = best->x; o.skY = best->y; o.skSince = now; o.skPressAt = 0; o.skTries = 0;
                 g_mountClaim[slot] = best->ptr; g_mountClaimAt[slot] = now;
                 if (best->ptr != o.seekLogP || now - o.seekLogAt > 8000) { o.seekLogP = best->ptr; o.seekLogAt = now;
-                    Log("ai: P%d goes for the free mount (type %d) at (%d,%d)", pn, best->type, (int)best->x, (int)best->y); } }
+                    LogDiag("ai: P%d goes for the free mount (type %d) at (%d,%d)", pn, best->type, (int)best->x, (int)best->y); } }
         }
         // an animal orb: only if every human already has one and this bot doesn't, and it's the nearest pet-less bot
         if (!o.seek && !me.hasPet && !humanNoPet) {
@@ -1783,7 +2178,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
                     if (k != mi && isBot[k] && p.present && p.alive && !p.hasPet && fabsf(an.x - p.x) + 2 * fabsf(an.y - p.y) < myD) nearest = false; }
                 if (!nearest) continue;
                 o.seek = 2; o.skX = an.x; o.skY = an.y; o.skSince = now; o.skTries = 0;
-                Log("ai: P%d goes for the animal orb (type %d) at (%d,%d)", pn, an.type, (int)an.x, (int)an.y); break; }
+                LogDiag("ai: P%d goes for the animal orb (type %d) at (%d,%d)", pn, an.type, (int)an.x, (int)an.y); break; }
         }
     }
     // ======== v0.6.3 unstick: the straight walk to P1 isn't getting closer (a ledge / cliff face in the way)
@@ -1817,14 +2212,14 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
                     if ((g_trail[ext].y - g_trail[j].y) * dir < 30) break; }
                 if ((rise >= (dir < 0 ? 100 : 140) && spanX < rise * 0.8f) || (drop && rise >= 100)) {
                     o.climb = true; o.climbDir = dir; o.climbTopY = g_trail[ext].y; o.trailI = best; o.probe = -1; o.ptBest = 1e9f; o.ptAt = now; o.trailUntil = now + 15000;
-                    Log("ai: P%d P1 went %d px %s%s: following P1's exact path from (%d,%d)", pn, (int)rise, dir < 0 ? "up a narrow strip" : "down",
+                    LogDiag("ai: P%d P1 went %d px %s%s: following P1's exact path from (%d,%d)", pn, (int)rise, dir < 0 ? "up a narrow strip" : "down",
                         drop ? " (dropped off a ledge)" : "", (int)g_trail[best].x, (int)g_trail[best].y);
                 }
             }
         }
         if (o.climb && (!lead || !walkMode || a.pinned || me.buried || o.trailI < 0 || now > o.trailUntil
                         || (me.y - o.climbTopY) * o.climbDir >= -15 || fabsf(lead->y - me.y) < 50)) {
-            Log("ai: P%d %s %s", pn, o.climbDir < 0 ? "climb" : "descent", !lead || !walkMode ? "interrupted" : now > o.trailUntil ? "timed out" : "done (level with P1)");
+            LogDiag("ai: P%d %s %s", pn, o.climbDir < 0 ? "climb" : "descent", !lead || !walkMode ? "interrupted" : now > o.trailUntil ? "timed out" : "done (level with P1)");
             o.climb = false; o.trailI = -1; o.bestD = d; o.bestAt = now; o.climbCool = now + 2500;
         }
         if (o.climb) {
@@ -1836,7 +2231,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             if (pd < o.ptBest - 4) { o.ptBest = pd; o.ptAt = now; }
             const bool reached = landing ? (me.y > g_trail[o.trailI - 1].y + 60) : (fabsf(dx) < 10 && fabsf(dy) < 12);
             if (reached || now - o.ptAt > (landing ? 3000u : 1500u)) {
-                if (landing && reached) Log("ai: P%d dropped off the ledge after P1", pn);
+                if (landing && reached) LogDiag("ai: P%d dropped off the ledge after P1", pn);
                 o.trailI += (reached || landing) ? 1 : 2; o.ptBest = 1e9f; o.ptAt = now;
                 if (o.trailI >= g_trailN) o.trailI = g_trailN - 1;
             }
@@ -1863,7 +2258,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             return w;
         }
         if (!lead || !walkMode || (a.qn && a.qKind == kQRevive) || d < 150 || a.pinned || me.buried || !g_door[slot].released) {
-            if (active) Log("ai: P%d unstick done (%s)", pn, !lead ? "no P1" : d < 150 ? "caught up with P1" : !walkMode ? kModeNames[a.mode] : "busy");
+            if (active) LogDiag("ai: P%d unstick done (%s)", pn, !lead ? "no P1" : d < 150 ? "caught up with P1" : !walkMode ? kModeNames[a.mode] : "busy");
             o.trailI = -1; o.probe = -1; o.bestD = d; o.bestAt = now;
             if (d < 150) o.unstickN = 0;
         } else {
@@ -1893,7 +2288,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             if (o.trailI >= 0 || o.probe >= 0) {
                 if (now > o.trailUntil || d < o.bestD - 120) {        // gave up, or it's working: back to the normal walk
                     const bool through = now <= o.trailUntil;
-                    Log("ai: P%d unstick %s", pn, through ? "got through (closer to P1 again)" : "timed out");
+                    LogDiag("ai: P%d unstick %s", pn, through ? "got through (closer to P1 again)" : "timed out");
                     o.trailI = -1; o.probe = -1; o.bestD = d; o.bestAt = now; o.unstickCool = now + (through ? 4000 : 2000);
                     if (through) o.unstickN = 0;
                 } else {
@@ -1907,7 +2302,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
                         if ((fabsf(dx) < 18 && fabsf(dy) < 9) || now - o.ptAt > 1500) {   // reached it (or can't): next point
                             o.trailI += (fabsf(dx) < 18 && fabsf(dy) < 9) ? 1 : 2; o.ptBest = 1e9f; o.ptAt = now;
                             while (o.trailI < g_trailN && (g_trail[o.trailI].x - me.x) * (lead->x - me.x) < -20) ++o.trailI;  // skip points that go away from P1
-                            if (o.trailI >= g_trailN) { Log("ai: P%d walked to the end of P1's path", pn); o.trailI = -1; o.bestD = d; o.bestAt = now; o.unstickCool = now + 3000; return out; }
+                            if (o.trailI >= g_trailN) { LogDiag("ai: P%d walked to the end of P1's path", pn); o.trailI = -1; o.bestD = d; o.bestAt = now; o.unstickCool = now + 3000; return out; }
                         }
                         const TrailPt& u = g_trail[o.trailI];
                         w.lx = StickTo(u.x - me.x, 4); w.ly = StickTo(-(u.y - me.y), 3);
@@ -1932,7 +2327,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             if (fabsf(an.x - me.x) < 100 && fabsf(an.y - me.y) < 40) {      // a margin around its |dx|<50,|dy|<20 pick-up box
                 if (fabsf(an.y - me.y) < 34) out.ly = me.y <= an.y ? 20000 : -20000;
                 if (out.lx && (an.x - me.x) * out.lx > 0) out.lx = 0;
-                if (now - o.avoidLogAt > 4000) { o.avoidLogAt = now; Log("ai: P%d steps around the animal orb (P1 doesn't have one)", pn); }
+                if (now - o.avoidLogAt > 4000) { o.avoidLogAt = now; LogDiag("ai: P%d steps around the animal orb (P1 doesn't have one)", pn); }
                 break; } }
     }
 
@@ -1947,7 +2342,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
         if (blocked || fabsf(toGo) < 120 || toGo * o.sprDir < 0 || (o.sprOffSince && now - o.sprOffSince > 250)) { o.sprDir = 0; o.boostAt = 0; }
     } else if (!blocked && bodyDir && fabsf(toGo) > 300 && toGo * bodyDir > 0) {
         o.sprDir = bodyDir; o.sprSince = now; o.sprOffSince = 0; o.boostAt = 0;
-        if (now - o.sprLogAt > 5000) { o.sprLogAt = now; Log("ai: P%d sprints %s (%d px to go, stick held steady)", pn, Dir((float)bodyDir), (int)fabsf(toGo)); }
+        if (now - o.sprLogAt > 5000) { o.sprLogAt = now; LogDiag("ai: P%d sprints %s (%d px to go, stick held steady)", pn, Dir((float)bodyDir), (int)fabsf(toGo)); }
     }
     if (o.sprDir) {
         out.lx = (SHORT)(o.sprDir * 32000);
@@ -1969,7 +2364,7 @@ static VPadState BotAiTickLayerCore(int slot, int gamePad, const GameSnapshot& g
             Queue(a, st, 2, now);
             o.nextOpener = now + 6000; o.sprDir = 0;
             out.buttons = st[0].buttons; out.lx = st[0].lx; out.ly = 0;
-            Log("ai: P%d opens on the %s with a sprint %s (%s)", pn, e.boss ? "boss" : "beefy enemy", y ? "Y (dive)" : "X (lunge)", Dir((float)d));
+            LogDiag("ai: P%d opens on the %s with a sprint %s (%s)", pn, e.boss ? "boss" : "beefy enemy", y ? "Y (dive)" : "X (lunge)", Dir((float)d));
             break; }
     }
     return out;
@@ -1995,12 +2390,12 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
     if (!me.alive) { o.pot = 0; return out; }
     // ---- bat chewing on the bot's head
     if (me.batHead) {
-        if (!o.batAt) { o.batAt = now; Log("ai: P%d has a bat on its head: tapping X to shake it off", pn); }
+        if (!o.batAt) { o.batAt = now; LogDiag("ai: P%d has a bat on its head: tapping X to shake it off", pn); }
         VPadState w; w.lx = out.lx; w.ly = out.ly;
         if (((now - o.batAt) / 50) % 2 == 0) w.buttons = kPadX;
         return w;
     }
-    if (o.batAt) { Log("ai: P%d is free of the bat (%d ms)", pn, (int)(now - o.batAt)); o.batAt = 0; }
+    if (o.batAt) { LogDiag("ai: P%d is free of the bat (%d ms)", pn, (int)(now - o.batAt)); o.batAt = 0; }
     // ---- potions
     {
         const float hp = HpRatio(me);
@@ -2009,13 +2404,13 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
             && !(a.qn && a.qKind == kQRevive) && a.reviveTarget < 0
             && gs.storeCount == 0 && !gs.autoRun && !gs.paradeBeam) {
             a.qn = 0;   // drop the queued X/Y combo; the RB/B/RB cycle takes the pad (even mid-fight)
-            o.pot = 1; o.potItem = 9; o.potPrev = me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.potions;
-            Log("ai: P%d hp %d%% with %d potion%s: %s", pn, (int)(hp * 100), me.potions, me.potions == 1 ? "" : "s",
+            o.pot = 1; o.potItem = 9; o.potPrev = me.bow ? 1 : me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.potions;
+            LogDiag("ai: P%d hp %d%% with %d potion%s: %s", pn, (int)(hp * 100), me.potions, me.potions == 1 ? "" : "s",
                 me.equipped == 9 ? "potion already selected, drinking" : "switching to the potion with RB");
         }
         // bombs (item 8, f_ProjectileButton: B throws one up; it lands next to the thrower and blows up, damage
         // 2 x max(punch_pow_high, magic_pow)): same RB / B / RB-back cycle, at a bunch of enemies or a boss/beefy close by
-        if (!o.pot && me.bombs > 0 && now >= o.bombNext && a.mode == kFight && !(out.buttons & ~(kPadX | kPadY)) && out.rt < 0x40 && out.lt < 0x40 && !me.jumping && me.bodyY > -5
+        if (!o.pot && me.bombs > 0 && now >= o.bombNext && now >= o.itemNext && a.mode == kFight && !(out.buttons & ~(kPadX | kPadY)) && out.rt < 0x40 && out.lt < 0x40 && !me.jumping && me.bodyY > -5
             && !me.buried && !a.pinned && gs.storeCount == 0 && !gs.autoRun && !gs.vsFight) {
             int nClose = 0; bool big = false;
             for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
@@ -2023,8 +2418,8 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
                 if (fabsf(e.x - me.x) < 130 && fabsf(e.y - me.y) < 35) { ++nClose; if (e.boss || e.beefy) big = true; } }
             if (nClose >= 3 || (big && nClose >= 1)) {
                 a.qn = 0;   // drop the queued X/Y combo; the RB/B/RB cycle takes the pad
-                o.pot = 1; o.potItem = 8; o.potPrev = me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.bombs;
-                Log("ai: P%d bomb time: %d enemies close%s (%d bomb%s): %s", pn, nClose, big ? " incl. a boss/beefy" : "", me.bombs, me.bombs == 1 ? "" : "s",
+                o.pot = 1; o.potItem = 8; o.potPrev = me.bow ? 1 : me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.bombs;
+                LogDiag("ai: P%d bomb time: %d enemies close%s (%d bomb%s): %s", pn, nClose, big ? " incl. a boss/beefy" : "", me.bombs, me.bombs == 1 ? "" : "s",
                     me.equipped == 8 ? "bomb already selected" : "switching to the bomb with RB");
             }
         }
@@ -2041,8 +2436,7 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
                 if (e.health <= 0 || !e.onScreen) continue;
                 if (!(e.boss || gs.bossFight)) continue;
                 if (fabsf(e.x - me.x) < 200 && fabsf(e.y - me.y) < 90) { bossNear = true; break; } }
-            bool reserve = false; int partySand = 0, keeper = -1;
-            for (int i = 0; i < 4; ++i) if (gs.players[i].present) partySand += gs.players[i].beefies;
+            bool reserve = false; int keeper = -1;
             for (int i = 0; i < gs.ripoffCount; ++i) {
                 const auto& R = gs.ripoffs[i];
                 if (!(R.ready || R.active)) continue;
@@ -2059,7 +2453,62 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
             if (bossNear && keeper != mi) {
                 a.qn = 0;
                 o.pot = 1; o.potItem = 11; o.potPrev = me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.beefies;
-                Log("ai: P%d eats a sandwich to fight the boss beefy%s", pn, reserve ? " (keeping another for a door)" : "");
+                LogDiag("ai: P%d eats a sandwich to fight the boss beefy%s", pn, reserve ? " (keeping another for a door)" : "");
+            }
+        }
+        // v0.7.0 horn (equippeditem 6) and boomerang (equippeditem 3): same RB / B / RB-back cycle.
+        const bool freeHands = !me.jumping && me.bodyY > -5 && !me.buried && !me.blobbed && !me.antlion && !me.frozen && !me.horsePtr
+            && !me.onCatapult && !o.climb && !a.pinned && !(a.qn && a.qKind == kQRevive) && a.reviveTarget < 0
+            && gs.storeCount == 0 && !gs.autoRun && !gs.paradeBeam && !me.beefy;
+        // v0.7.2: the bow is the main item. If something else is selected and we're not mid-use, tap RB back to it
+        // (a few tries; if it won't come back, leave it alone for 30 s instead of cycling forever).
+        if (!o.pot && freeHands && me.bow && me.equipped != 1 && me.equipped != 2 && !cb_DigBusy(slot) && !gs.arenaBattle && !gs.vsFight && now >= o.bowHoldUntil) {
+            if (o.bowTries >= 6) { o.bowHoldUntil = now + 30000; o.bowTries = 0; if (now - o.itemLogAt > 5000) { o.itemLogAt = now; Log("bots: P%d item switch: can't get back to the bow (item %d); leaving it for 30 s", pn, me.equipped); } }
+            else if (now >= o.bowFixAt) {
+                o.bowFixAt = now + 700; ++o.bowTries; o.bowTapAt = now;
+                if (now - o.itemLogAt > 5000) { o.itemLogAt = now; Log("bots: P%d item switch: item %d is selected, going back to the bow with RB", pn, me.equipped); }
+            }
+            if (now - o.bowTapAt < 80 && o.bowTapAt) { VPadState w2 = out; w2.buttons |= kPadRB; return w2; }
+        } else if (me.equipped == 1) { o.bowTries = 0; }
+        if (!o.pot && freeHands) {
+            int useItem = 0; const char* why = "";
+            if (me.horn && now >= o.hornNext) {   // scripted progress use: not throttled by itemNext
+                // spots: LEVEL20 Hawkster hut / LEVEL31 top of Snow World (stand in p_game.mud), LEVEL45 Flooded Temple
+                // (p_game.bossdoor1 closed; the horn on frame 37 opens it from anywhere in the level)
+                bool inMud = gs.mudKnown && fabsf(me.x - gs.mudX) < (gs.mudW > 0 ? gs.mudW / 2 : 60) - 4 && fabsf(me.y - gs.mudY) < (gs.mudH > 0 ? gs.mudH / 2 : 40) - 2;
+                if ((gs.level == 20 || (gs.level == 31 && gs.hawksterFound != 1)) && inMud) { useItem = 6; why = "at the Hawkster mud"; }
+                else if (gs.level == 45 && gs.bossDoorKnown && gs.bossDoorClosed) { useItem = 6; why = "to open the Flooded Temple door"; }
+                // (no combat use: PLAYER horn frame 14 sets force_y on the player blowing it, i.e. it launches the
+                // blower upward, not enemies)
+            }
+            if (!useItem && me.boomerang && !me.boomOut && now >= o.boomNext && now >= o.itemNext && a.mode == kFight && me.equipped == 1 && !cb_DigBusy(slot) && !BoomAirNearI(gs, me)) {
+                int ahead = 0;
+                for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
+                    if (!BoomTargetOkI(e, me)) continue;       // never at fliers / airborne / higher targets
+                    float dx = (e.x - me.x) * (me.facing ? me.facing : 1);
+                    if (dx > 60 && dx < 420 && fabsf(e.y - me.y) < 25) ++ahead; }
+                if (ahead >= 1 && !Chance(a, 35)) ahead = 0;   // and only now and then
+                if (ahead >= 1) { useItem = 3; why = "at enemies ahead (stun)"; }
+                if (!useItem && gs.enemiesOnScreen == 0) {     // fetch pickups / break a gate ahead from a distance
+                    int pk = 0;
+                    for (int i = 0; i < gs.pickupCount; ++i) { const GsThing& p = gs.pickups[i];
+                        if (!p.onScreen) continue;
+                        float dx = (p.x - me.x) * (me.facing ? me.facing : 1);
+                        if (dx > 80 && dx < 400 && fabsf(p.y - me.y) < 30) ++pk; }
+                    bool gateAhead = false;
+                    for (int i = 0; i < gs.breakableCount; ++i) { const GsThing& b = gs.breakables[i];
+                        if (b.kind != 3 || b.health <= 0) continue;
+                        float dx = (b.hitX - me.x) * (me.facing ? me.facing : 1);
+                        if (dx > 80 && dx < 400) gateAhead = true; }
+                    if (pk >= 1) { useItem = 3; why = "to fetch pickups ahead"; }
+                    else if (gateAhead) { useItem = 3; why = "at a gate ahead"; }
+                }
+            }
+            if (useItem) {
+                a.qn = 0;
+                o.pot = 1; o.potItem = useItem; o.potPrev = me.bow ? 1 : me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = 0;
+                LogDiag("ai: P%d %s %s", pn, useItem == 6 ? "horn" : "boomerang", why);
+                if (now - o.itemLogAt > 5000) { o.itemLogAt = now; Log("bots: P%d item switch: %s %s (item %d -> %d); holding for %d s afterwards, then back to the bow", pn, useItem == 6 ? "horn" : "boomerang", why, me.equipped, useItem, (int)(kItemHoldMs / 1000)); }
             }
         }
         if (o.pot) {
@@ -2070,24 +2519,31 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
             auto press = [&](WORD b) { o.potAt = now; e = 0; ++o.potPresses; (void)b; };
             if (o.pot == 1) {                                     // RB until the potion is the selected item
                 if (me.equipped == o.potItem && e >= 250) { o.pot = 2; o.potAt = now; e = 0; }
-                else if (o.potPresses >= 8) { Log("ai: P%d couldn't find the %s with RB (item %d); giving up", pn, o.potItem == 8 ? "bomb" : "potion", me.equipped); o.pot = 4; o.potPresses = 0; o.potAt = now; }
+                else if (o.potPresses >= 8) { LogDiag("ai: P%d couldn't find the %s with RB (item %d); giving up", pn, o.potItem == 8 ? "bomb" : o.potItem == 6 ? "horn" : o.potItem == 3 ? "boomerang" : "potion", me.equipped); o.pot = 4; o.potPresses = 0; o.potAt = now; }
                 else if (e >= 350) press(kPadRB);
                 if (o.pot == 1 && now - o.potAt < 80 && o.potPresses) w.buttons = kPadRB;
             } else if (o.pot == 2) {                              // drink
                 if (e < 100) w.buttons = kPadB;
                 else if (e >= 600) {
-                    if (o.potItem == 8) Log("ai: P%d %s (%d -> %d bombs)", pn, me.bombs < o.potCount ? "threw a bomb" : "pressed B (no bomb thrown?)", o.potCount, me.bombs);
-                    else if (o.potItem == 11) Log("ai: P%d %s (%d -> %d sandwiches)", pn, me.beefies < o.potCount ? "ate a sandwich" : "pressed B (no sandwich used?)", o.potCount, me.beefies);
-                    else Log("ai: P%d %s (%d -> %d potions)", pn, me.potions < o.potCount ? "drank a potion" : "pressed B (no potion used?)", o.potCount, me.potions);
+                    if (o.potItem == 8) LogDiag("ai: P%d %s (%d -> %d bombs)", pn, me.bombs < o.potCount ? "threw a bomb" : "pressed B (no bomb thrown?)", o.potCount, me.bombs);
+                    else if (o.potItem == 11) LogDiag("ai: P%d %s (%d -> %d sandwiches)", pn, me.beefies < o.potCount ? "ate a sandwich" : "pressed B (no sandwich used?)", o.potCount, me.beefies);
+                    else if (o.potItem == 6) LogDiag("ai: P%d blew the horn", pn);
+                    else if (o.potItem == 3) LogDiag("ai: P%d threw the boomerang", pn);
+                    else LogDiag("ai: P%d %s (%d -> %d potions)", pn, me.potions < o.potCount ? "drank a potion" : "pressed B (no potion used?)", o.potCount, me.potions);
                     o.pot = 4; o.potPresses = 0; o.potAt = now;
                 }
             } else if (o.pot == 4) {                              // RB back to the previous item (the bow)
                 bool back = o.potPrev == 0 || o.potPrev == o.potItem || me.equipped == o.potPrev;
-                auto done = [&]() { o.pot = 0; if (o.potItem == 8) o.bombNext = now + 6000; else if (o.potItem != 11) o.potNext = now + 8000; };
+                auto done = [&]() { o.pot = 0;
+                    if (o.potItem == 8) { o.bombNext = now + 20000; o.itemNext = now + kItemHoldMs; }
+                    else if (o.potItem == 6) { o.hornNext = now + 12000; }   // scripted use: no combat-item hold
+                    else if (o.potItem == 3) { o.boomNext = now + 40000; o.itemNext = now + kItemHoldMs; }   // the boomerang: rarely
+                    else if (o.potItem != 11) o.potNext = now + 8000;   // potions are for emergencies: 8 s between drinks
+                    if (o.potItem != 9 && o.potItem != 11 && now - o.itemLogAt > 3000) { o.itemLogAt = now; Log("bots: P%d item switch: back on item %d%s after a special use (next special use in %d s)", pn, me.equipped, me.equipped == 1 ? " (the bow)" : "", (int)(kItemHoldMs / 1000)); } };
                 if (back && now - o.potAt >= 250) {
-                    if (o.potPrev && o.potPrev != o.potItem) Log("ai: P%d back to item %d%s", pn, me.equipped, me.equipped == 1 ? " (the bow)" : "");
+                    if (o.potPrev && o.potPrev != o.potItem) LogDiag("ai: P%d back to item %d%s", pn, me.equipped, me.equipped == 1 ? " (the bow)" : "");
                     done();
-                } else if (o.potPresses >= 8) { Log("ai: P%d couldn't get back to item %d (item %d)", pn, o.potPrev, me.equipped); done(); }
+                } else if (o.potPresses >= 8) { LogDiag("ai: P%d couldn't get back to item %d (item %d)", pn, o.potPrev, me.equipped); done(); }
                 else if (!back && now - o.potAt >= 350) press(kPadRB);
                 if (o.pot == 4 && now - o.potAt < 80 && o.potPresses) w.buttons = kPadRB;
             }
@@ -2099,10 +2555,10 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
     //      unload while he's stunned (cannon), else guard (LT) in the boat's lane so the cannonball lines up with him
     if (gs.catKnown) {
         // mode 4 -> 2 -> 1 (the 2 lasts one frame, so 4 -> 1 too) = punch2_1, the bear slap; 6 -> 1 = punch2_2, the charge
-        if ((o.catPrevMode == 2 || o.catPrevMode == 4) && gs.catMode == 1 && gs.catStun <= 0) { o.bearUntil = now + 3500; Log("ai: P%d catfish bear slap: keep moving, no guard", pn); }
+        if ((o.catPrevMode == 2 || o.catPrevMode == 4) && gs.catMode == 1 && gs.catStun <= 0) { o.bearUntil = now + 3500; LogDiag("ai: P%d catfish bear slap: keep moving, no guard", pn); }
         if (gs.catMode != 1 || gs.catStun > 0) { if (gs.catMode != 1 && gs.catMode != 2) o.bearUntil = 0; }
         o.catPrevMode = gs.catMode; o.catSeen = now;
-        auto state = [&](int st, const char* what) { if (o.catState != st) { o.catState = st; Log("ai: P%d catfish: %s", pn, what); } };
+        auto state = [&](int st, const char* what) { if (o.catState != st) { o.catState = st; LogDiag("ai: P%d catfish: %s", pn, what); } };
         // while this layer steers (guard stops walking), keep the brain's stuck / pin guesses from firing
         auto calm = [&]() { a.progAt = now; a.progX = me.x; a.progY = me.y; a.stuckJumps = 0; a.failedJumps = 0; a.pinGuess = false; a.blkAt = now; };
         const float dyCat = me.y - gs.catY;
@@ -2165,15 +2621,15 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
             if (jabZone && ((gs.catMode == 4 && fabsf(dy) <= 10 && fabsf(dx) <= 60) || gs.catBusy)) { g.lt = 255; g.lx = 0; g.ly = 0; }
             state(gs.catMode >= 5 || gs.catHp < gs.catHpMax * 0.5f ? 7 : 6, gs.catMode >= 5 || gs.catHp < gs.catHpMax * 0.5f
                 ? "phase 2: waiting in front of the boat to sidestep his charge" : "guarding in the boat's lane, waiting for a hairball");
-            if (now - o.catLogAt > 8000) { o.catLogAt = now; Log("ai: P%d catfish mode %d stun %d hp %d/%d; me (%d,%d) target (%d,%d)%s", pn, gs.catMode, gs.catStun,
+            if (now - o.catLogAt > 8000) { o.catLogAt = now; LogDiag("ai: P%d catfish mode %d stun %d hp %d/%d; me (%d,%d) target (%d,%d)%s", pn, gs.catMode, gs.catStun,
                 (int)gs.catHp, (int)gs.catHpMax, (int)me.x, (int)me.y, (int)tx, (int)laneY, g.lt ? " guarding" : ""); }
             calm(); return g;
         }
-    } else if (o.catState >= 0 && now - o.catSeen > 3000) { Log("ai: P%d catfish fight over", pn); o.catState = -1; o.catPrevMode = -1; }
+    } else if (o.catState >= 0 && now - o.catSeen > 3000) { LogDiag("ai: P%d catfish fight over", pn); o.catState = -1; o.catPrevMode = -1; }
     // ---- river: rafts
     const bool onRaft = me.horsePtr && me.horseChase;
-    if (onRaft) { if (o.raftP != me.horsePtr) { o.raftP = me.horsePtr; o.raftSince = now; Log("ai: P%d is on a raft", pn); } g_raftClaim[slot] = 0; }
-    else if (o.raftP) { Log("ai: P%d is off the raft (%d s on it)", pn, (int)((now - o.raftSince) / 1000)); o.raftP = 0; o.raftNoSeek = now + 3000; }
+    if (onRaft) { if (o.raftP != me.horsePtr) { o.raftP = me.horsePtr; o.raftSince = now; LogDiag("ai: P%d is on a raft", pn); } g_raftClaim[slot] = 0; }
+    else if (o.raftP) { LogDiag("ai: P%d is off the raft (%d s on it)", pn, (int)((now - o.raftSince) / 1000)); o.raftP = 0; o.raftNoSeek = now + 3000; }
     bool foeNear = false;
     for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i]; if (e.health > 0 && fabsf(e.x - me.x) < 140 && fabsf(e.y - me.y) < 40) foeNear = true; }
     bool rockLane = false;
@@ -2191,9 +2647,9 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
         if (best >= 0) {
             const auto& R = gs.rafts[best];
             if (g_raftClaim[slot] != R.ptr) { g_raftClaim[slot] = R.ptr; o.raftTries = 0; o.raftPressAt = 0; o.raftSince = now;
-                Log("ai: P%d goes for the raft at (%d,%d)", pn, (int)R.x, (int)R.y); }
+                LogDiag("ai: P%d goes for the raft at (%d,%d)", pn, (int)R.x, (int)R.y); }
             g_raftClaimAt[slot] = now;
-            if (now - o.raftSince > 9000 || o.raftTries >= 3) { Log("ai: P%d gives up on that raft", pn); g_raftClaim[slot] = 0; o.raftNoSeek = now + 8000; return out; }
+            if (now - o.raftSince > 9000 || o.raftTries >= 3) { LogDiag("ai: P%d gives up on that raft", pn); g_raftClaim[slot] = 0; o.raftNoSeek = now + 8000; return out; }
             const DWORD age = (DWORD)now - gs.tick < 400 ? (DWORD)now - gs.tick : 0;
             float rx = R.x - 4.f * 30.f * age / 1000.f;            // it drifts left ~4 px/frame while free
             float dx = rx - me.x, dy = R.y - me.y;
@@ -2214,10 +2670,10 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
         float dx = K.x - me.x, dy = me.y - K.y;
         if (dx < -10 || dx > 420 || fabsf(dy) > 22) continue;
         if (dx < 160 && fabsf(dy) < 12 && !me.jumping && now - o.rockJumpAt > 600) {   // too late to step aside: jump it
-            o.rockJumpAt = now; Log("ai: P%d jumps a rock %d px ahead", pn, (int)dx);
+            o.rockJumpAt = now; LogDiag("ai: P%d jumps a rock %d px ahead", pn, (int)dx);
         }
         out.ly = dy >= 0 ? -32000 : 32000;                         // step out of its lane (ly > 0 = up = smaller y)
-        if (now - o.rockLogAt > 3000) { o.rockLogAt = now; Log("ai: P%d steps out of a rock's lane (%d px ahead, %d px off)", pn, (int)dx, (int)dy); }
+        if (now - o.rockLogAt > 3000) { o.rockLogAt = now; LogDiag("ai: P%d steps out of a rock's lane (%d px ahead, %d px off)", pn, (int)dx, (int)dy); }
         break;
     }
     if (o.rockJumpAt && now - o.rockJumpAt < 120) out.buttons |= kPadA;
@@ -2236,6 +2692,7 @@ static VPadState BotAiTickLayer063(int slot, int gamePad, const GameSnapshot& gs
 struct Ov4 { int catLog = 0; ULONGLONG catLogAt = 0, catFireAt = 0, ripLogAt = 0, ripTapAt = 0; ULONGLONG blobAt = 0, guardAt = 0, guardEnd = 0, guardCool = 0, guardLogAt = 0, turnAt = 0; int guardDir = 0, guards = 0; ULONGLONG parLogAt = 0, parBombAt = 0, parBeamAt = 0, parShotAt = 0, geyserAt = 0, gooAt = 0, acidAt = 0, parFrontAt = 0, bossLogAt = 0, bossAtkSeen = 0, punishUntil = 0, juggleNext = 0, bossCastNext = 0; int bossLog = 0; int parLog = 0; ULONGLONG digTapAt = 0, digLogAt = 0, digAt = 0, digLootUntil = 0; int digPrev = 0, digPhase = 0, digPresses = 0; ULONGLONG wormAt = 0, wormFleeUntil = 0, wormHelpAt = 0; float wormX = 0, wormY = 0; };
 static Ov4 g_ov4[kBotSlotCount];
 static bool g_digOn[kBotSlotCount]; static float g_digCX[kBotSlotCount], g_digCY[kBotSlotCount];
+extern "C" bool cb_DigBusy(int slot) { return g_digOn[slot] || g_ov4[slot].digPhase != 0; }
 static int g_catClaim[kBotSlotCount] = { -1, -1, -1 }, g_catClaim2[kBotSlotCount] = { -1, -1, -1 }; static ULONGLONG g_catClaimAt[kBotSlotCount];
 
 // Enemy types that take magic much better than melee. Identified by enemy.e_type
@@ -2261,16 +2718,19 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
     // (the yellow arrow flips with those frames); otherwise alternate every 50 ms starting right.
     if (gs.inLevel && !gs.vsFight && gamePad >= 0 && gamePad < 4) {
         const GsPlayer& g = gs.players[gamePad];
-        if (g.present && g.alive && g.health > 0 && g.antlion) {
+        if (g.present && g.alive && g.health > 0 && (g.antlion || g.frozen)) {
+            const bool frz = !g.antlion;   // v0.7.0 ice freeze: same alternating stick R,L,R,... as the antlion
             if (!q.wormAt) {
                 q.wormAt = now; q.guardAt = 0; q.digPhase = 0;
                 if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
                 if (g.captor) { q.wormX = g.captorX; q.wormY = g.captorY; }
                 else { q.wormX = g.x; q.wormY = g.y; }
-                Log("ai: P%d is grabbed by a sand worm (antlion); wiggling the stick right/left to get out", g.num ? g.num : pn);
+                if (frz) Log("ai: P%d is frozen in ice; wiggling the stick right/left to break out", g.num ? g.num : pn);
+                else Log("ai: P%d is grabbed by a sand worm (antlion); wiggling the stick right/left to get out", g.num ? g.num : pn);
             }
             a.progAt = now; a.progX = g.x; a.progY = g.y; a.stuckJumps = 0; a.failedJumps = 0; a.pinGuess = false; a.blkAt = now;
-            bool wantRight = (g.bodyFrame >= 6 && g.bodyFrame <= 13)
+            bool wantRight = frz ? ((g.bodyFrame >= 8 && g.bodyFrame <= 16) ? (g.bodyFrame % 2 == 0) : (((now - q.wormAt) / 50) % 2 == 0))
+                : (g.bodyFrame >= 6 && g.bodyFrame <= 13)
                 ? (g.bodyFrame % 2 == 0)
                 : (((now - q.wormAt) / 50) % 2 == 0);
             VPadState w; w.lx = wantRight ? 32000 : -32000;
@@ -2300,7 +2760,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             if (awayLeft || awayRight) {
                 out.lx = (SHORT)(awayLeft ? 32000 : -32000);
                 if (now - a.edgeLogAt > 2500) { a.edgeLogAt = now;
-                    Log("ai: P%d at the trailing edge; turning back toward P1", pn); }
+                    LogDiag("ai: P%d at the trailing edge; turning back toward P1", pn); }
             }
         }
     }
@@ -2321,7 +2781,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             const auto& G = gs.geysers[gi];
             out.ly = (me.y >= G.y) ? (SHORT)-32000 : (SHORT)32000;   // stick down = larger y
             if (now - q.geyserAt > 1500) { q.geyserAt = now;
-                Log("ai: P%d sidesteps a lava geyser at (%d,%d)", pn, (int)G.x, (int)G.y); }
+                LogDiag("ai: P%d sidesteps a lava geyser at (%d,%d)", pn, (int)G.x, (int)G.y); }
         }
     }
     // ---- factory hazards (LEVEL58 industrial_poison streams + spike crushers / acid pool).
@@ -2387,7 +2847,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 const GsPlayer& t = gs.players[ti];
                 if (inAcid(t.x, t.y) && fabsf(t.y - gs.walkY) > 80) {
                     a.qn = 0; a.reviveTarget = -1; reviving = false;
-                    if (now - q.acidAt > 2000) { q.acidAt = now; Log("ai: P%d skips a revive deep in the acid", pn); }
+                    if (now - q.acidAt > 2000) { q.acidAt = now; LogDiag("ai: P%d skips a revive deep in the acid", pn); }
                 }
             }
             if (reviving) {
@@ -2415,7 +2875,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 else w.lt = 255;
             }
             if (now - q.acidAt > 2000) { q.acidAt = now;
-                Log("ai: P%d leaves the acid toward the walkway (y %d -> %d)", pn, (int)me.y, (int)gs.walkY); }
+                LogDiag("ai: P%d leaves the acid toward the walkway (y %d -> %d)", pn, (int)me.y, (int)gs.walkY); }
             a.progAt = now; a.progX = me.x; a.progY = me.y; a.stuckJumps = 0; a.failedJumps = 0;
             a.qn = 0;
             return w;
@@ -2439,7 +2899,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
             }
             if (now - q.gooAt > 2000) { q.gooAt = now;
-                Log("ai: P%d guards (LT) against industrial poison and moves to the clear path (y %d)", pn, (int)safeY); }
+                LogDiag("ai: P%d guards (LT) against industrial poison and moves to the clear path (y %d)", pn, (int)safeY); }
             a.progAt = now; a.progX = me.x; a.progY = me.y; a.stuckJumps = 0;
             return w;
         }
@@ -2449,7 +2909,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             w.lx = StickTo(away, 4);
             w.ly = StickTo(gs.walkY - me.y, 3);
             if (now - q.acidAt > 2000) { q.acidAt = now;
-                Log("ai: P%d steps out from under a dropping crusher at (%d,%d)", pn, (int)gs.spikes[crush].x, (int)gs.spikes[crush].y); }
+                LogDiag("ai: P%d steps out from under a dropping crusher at (%d,%d)", pn, (int)gs.spikes[crush].x, (int)gs.spikes[crush].y); }
             a.qn = 0; a.progAt = now; a.progX = me.x; a.progY = me.y; a.stuckJumps = 0;
             return w;
         }
@@ -2522,7 +2982,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                     else w.buttons = kPadX;
                 }
                 if (now - q.wormHelpAt > 2000) { q.wormHelpAt = now;
-                    Log("ai: P%d attacks the sand worm holding a teammate at (%d,%d)", pn, (int)worm->x, (int)worm->y); }
+                    LogDiag("ai: P%d attacks the sand worm holding a teammate at (%d,%d)", pn, (int)worm->x, (int)worm->y); }
                 if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
                 calm();
                 return w;
@@ -2561,7 +3021,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             }
             VPadState w; w.ly = ly;
             clampDeck(w); calm();
-            if (now - q.parBombAt > 1500) { q.parBombAt = now; Log("ai: P%d sidesteps a bomb at (%d,%d)", pn, (int)gs.bombLands[bi].x, (int)gs.bombLands[bi].y); }
+            if (now - q.parBombAt > 1500) { q.parBombAt = now; LogDiag("ai: P%d sidesteps a bomb at (%d,%d)", pn, (int)gs.bombLands[bi].x, (int)gs.bombLands[bi].y); }
             if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
             return w;
         }
@@ -2572,7 +3032,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             w.lt = 255;
             if (!q.parBeamAt) q.parBeamAt = now;
             if (now - q.parBeamAt < 900) {
-                if (now - q.parLogAt > 2000) { q.parLogAt = now; Log("ai: P%d guards (LT, facing left) against the troll's eye beam", pn); }
+                if (now - q.parLogAt > 2000) { q.parLogAt = now; LogDiag("ai: P%d guards (LT, facing left) against the troll's eye beam", pn); }
                 clampDeck(w); calm();
                 if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
                 return w;
@@ -2603,21 +3063,21 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             bool canMagic = me.magic >= 25 && adx > 80 && adx < 500;
             if (gs.paradeCharge && canBow && now >= a.nextJumpArrow && Chance(a, 40)) {
                 q.parShotAt = now + 700; a.nextJumpArrow = now + 4000 + Rand(a) % 2000;
-                Log("ai: P%d jump-arrow at the troll's eye (charging, frame %d)", pn, gs.paradeLaser);
+                LogDiag("ai: P%d jump-arrow at the troll's eye (charging, frame %d)", pn, gs.paradeLaser);
                 a.qn = 0;
                 Step s[] = { { kPadA, 0, 0, lx, 0, 110 }, { 0, 0, 0, lx, 0, 180 }, { kPadB, 0, 0, lx, 0, 100 }, { 0, 0, 0, 0, 0, 400 } };
                 Queue(a, s, 4, now); Running(a, now, out); clampDeck(out); calm(); return out;
             }
             if (canBow && (gs.paradeCharge || now >= a.nextArrow)) {
                 q.parShotAt = now + 600; a.nextArrow = now + 900;
-                if (now - q.parLogAt > 1500) { q.parLogAt = now; Log("ai: P%d shoots the troll%s (%d px, hp %d)", pn, gs.paradeCharge ? " to interrupt the laser" : "", (int)adx, (int)gs.paradeTrollHp); }
+                if (now - q.parLogAt > 1500) { q.parLogAt = now; LogDiag("ai: P%d shoots the troll%s (%d px, hp %d)", pn, gs.paradeCharge ? " to interrupt the laser" : "", (int)adx, (int)gs.paradeTrollHp); }
                 a.qn = 0;
                 Step s[] = { { 0, 0, 0, lx, 0, 80 }, { kPadB, 0, 0, lx, 0, 90 }, { 0, 0, 0, 0, 0, 180 } };
                 Queue(a, s, 3, now); Running(a, now, out); clampDeck(out); calm(); return out;
             }
             if (canMagic && gs.paradeCharge && now >= a.nextCast) {
                 q.parShotAt = now + 800; a.nextCast = now + 4000;
-                Log("ai: P%d magic projectile at the troll (charging, mp %d)", pn, (int)me.magic);
+                LogDiag("ai: P%d magic projectile at the troll (charging, mp %d)", pn, (int)me.magic);
                 a.qn = 0;
                 Step s[] = { { 0, 0, 255, lx, 0, 120 }, { kPadB, 0, 255, lx, 0, 130 }, { 0, 0, 0, 0, 0, 250 } };
                 Queue(a, s, 3, now); Running(a, now, out); clampDeck(out); calm(); return out;
@@ -2636,7 +3096,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             if (fabsf(dx) > 14) w.lx = (SHORT)(dx > 0 ? 30000 : -30000);
             if (fabsf(dy) > 8) w.ly = (SHORT)(dy < 0 ? 30000 : -30000);
             clampDeck(w); calm();
-            if (now - q.parLogAt > 4000) { q.parLogAt = now; Log("ai: P%d knocks a boarder off the carriage at (%d,%d)", pn, (int)board->x, (int)board->y); }
+            if (now - q.parLogAt > 4000) { q.parLogAt = now; LogDiag("ai: P%d knocks a boarder off the carriage at (%d,%d)", pn, (int)board->x, (int)board->y); }
             // don't return: let the 063/core fight buttons (X/Y/throw) through, we only steer
             out.lx = w.lx; out.ly = w.ly;
             return out;
@@ -2649,7 +3109,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             // v0.6.7 safe spot: the front (right) edge of the roof, out of the troll's fist reach; shoot back from there
             else if (gs.paradeRightX > gs.paradeLeftX + 100 && me.x < gs.paradeRightX - 60) {
                 w.lx = 26000;
-                if (now - q.parFrontAt > 5000) { q.parFrontAt = now; Log("ai: P%d moves to the front of the carriage, out of the troll's reach", pn); }
+                if (now - q.parFrontAt > 5000) { q.parFrontAt = now; LogDiag("ai: P%d moves to the front of the carriage, out of the troll's reach", pn); }
             }
             clampDeck(w);
             out.lx = w.lx; out.ly = w.ly;
@@ -2668,7 +3128,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             float d = fabsf(e.x - me.x) + 2 * fabsf(e.y - me.y);
             if (d < bd) { bd = d; B = &e; } }
         auto blog = [&](int k, const char* fmt, int v1, int v2) {
-            if (q.bossLog != k || now - q.bossLogAt > 2500) { q.bossLog = k; q.bossLogAt = now; Log(fmt, pn, v1, v2); } };
+            if (q.bossLog != k || now - q.bossLogAt > 2500) { q.bossLog = k; q.bossLogAt = now; LogDiag(fmt, pn, v1, v2); } };
         // (2) landing markers (crosshairs / lob shadows): step in depth away, keep the fight going
         if (!bbusy && (gs.bossFight || B)) {
             int bi = -1; float best = 1e9f;
@@ -2741,11 +3201,11 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 }
             }
             // (6) air juggle: the boss is airborne (juggled / hovering low) and in reach -> jump X X X
-            if (!me.beefy && !me.jumping && now >= q.juggleNext && !b.nohit && b.bodyY < -25 && b.bodyY > -170
+            if (g_Ini.airJuggles && !me.beefy && !me.jumping && now >= q.juggleNext && !b.nohit && b.bodyY < -25 && b.bodyY > -170
                 && adx < m.hw + 45 && fabsf(dy) < 22) {
                 q.juggleNext = now + 1600; a.qn = 0;
                 SHORT lx = (SHORT)((dx >= 0 ? 1 : -1) * 12000);
-                Log("ai: P%d air juggle on the boss (body_y %d)", pn, (int)b.bodyY);
+                LogDiag("ai: P%d air juggle on the boss (body_y %d)", pn, (int)b.bodyY);
                 Step s[] = { { kPadA, 0, 0, lx, 0, 110 }, { 0, 0, 0, lx, 0, 130 },
                              { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 90 }, { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 90 },
                              { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 90 }, { kPadX, 0, 0, 0, 0, 80 }, { 0, 0, 0, 0, 0, 200 } };
@@ -2765,7 +3225,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 }
                 if (inReach && me.magic >= 25 && now >= q.bossCastNext) {   // magic splash first (RT+Y), then combos
                     q.bossCastNext = now + 3000; a.nextCast = now + 3000; a.qn = 0;
-                    Log("ai: P%d magic on the stunned / recovering boss (mp %d)", pn, (int)me.magic);
+                    LogDiag("ai: P%d magic on the stunned / recovering boss (mp %d)", pn, (int)me.magic);
                     Step s[] = { { 0, 0, 255, 0, 0, 120 }, { kPadY, 0, 255, 0, 0, 150 }, { 0, 0, 0, 0, 0, 250 } };
                     Queue(a, s, 3, now); Running(a, now, out); calm(); return out;
                 }
@@ -2808,7 +3268,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
         q.guardAt = now; q.guardEnd = now + 120; q.guardDir = dir; ++q.guards;
         if (!(a.qn && a.qKind == kQRevive)) a.qn = 0;
         if (now - q.guardLogAt > 2500) { q.guardLogAt = now;
-            Log("ai: P%d guards (LT) against a projectile %d px %s (hits in %d ms)", pn, (int)fabsf(bestDx), dir > 0 ? "right" : "left", (int)(bestT * 1000)); }
+            LogDiag("ai: P%d guards (LT) against a projectile %d px %s (hits in %d ms)", pn, (int)fabsf(bestDx), dir > 0 ? "right" : "left", (int)(bestT * 1000)); }
     }
     if (!q.guardAt) {
         // ---- catapult (LEVEL28 launch phase): only the players' catapult (non-npc, green arrow) takes players, one at a
@@ -2830,13 +3290,13 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             bool onIt = me.onCatapult || (fabsf(me.x - c.x) < 35 && fabsf(me.y - c.y) < 15 && (c.frame == 6 || me.onCatapult));
             if (onIt) {
                 g_catClaim[slot] = cz; g_catClaim2[slot] = cz; g_catClaimAt[slot] = now;
-                if (!q.catFireAt) { q.catFireAt = now; Log("ai: P%d is on the catapult: will tap X to fire (any button sets the power)", pn); }
+                if (!q.catFireAt) { q.catFireAt = now; LogDiag("ai: P%d is on the catapult: will tap X to fire (any button sets the power)", pn); }
                 VPadState w;
                 ULONGLONG dt = now - q.catFireAt;
                 if (dt >= 450 && ((dt - 450) % 500) < 80) {
                     w.buttons = kPadX;
                     if (q.catLog != 3 || now - q.catLogAt > 1500) { q.catLog = 3; q.catLogAt = now;
-                        Log("ai: P%d taps X to fire the catapult", pn); }
+                        LogDiag("ai: P%d taps X to fire the catapult", pn); }
                 }
                 calm();
                 return w;
@@ -2853,8 +3313,8 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             if (go) { g_catClaim[slot] = cz; g_catClaim2[slot] = cz; g_catClaimAt[slot] = now; }
             int st = go ? 1 : 2;
             if (q.catLog != st || now - q.catLogAt > 6000) { q.catLog = st; q.catLogAt = now;
-                if (go) Log("ai: P%d walks onto the catapult at (%d,%d) to get launched", pn, (int)c.x, (int)c.y);
-                else Log("ai: P%d waits by the catapult at (%d,%d) for its turn (frame %d%s)", pn, (int)c.x, (int)c.y, c.frame, taken ? ", someone else is on it" : ""); }
+                if (go) LogDiag("ai: P%d walks onto the catapult at (%d,%d) to get launched", pn, (int)c.x, (int)c.y);
+                else LogDiag("ai: P%d waits by the catapult at (%d,%d) for its turn (frame %d%s)", pn, (int)c.x, (int)c.y, c.frame, taken ? ", someone else is on it" : ""); }
             float dx = tx - me.x, dy = ty - me.y;
             VPadState w;
             // full deflection even close in: the load window is only |dx| < 30, |dy| < 10, and a soft stick barely moves
@@ -2906,12 +3366,12 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                         if (!me.beefy && !eating && me.beefies > 0 && close && !melee && !R.busy) {
                             a.qn = 0;
                             o.pot = 1; o.potItem = 11; o.potPrev = me.equipped; o.potPresses = 0; o.potAt = now; o.potCount = me.beefies;
-                            Log("ai: P%d has a sandwich: eating it to rip the door at (%d,%d) off", pn, (int)R.x, (int)R.y);
+                            LogDiag("ai: P%d has a sandwich: eating it to rip the door at (%d,%d) off", pn, (int)R.x, (int)R.y);
                             eating = true;
                         } else if (now - q.ripLogAt > 6000) {
                             q.ripLogAt = now;
-                            if (me.beefy || me.ripping) Log("ai: P%d is beefy: mashing X to rip the door at (%d,%d) off", pn, (int)R.x, (int)R.y);
-                            else Log("ai: P%d walks to the door at (%d,%d) to eat a sandwich", pn, (int)R.x, (int)R.y);
+                            if (me.beefy || me.ripping) LogDiag("ai: P%d is beefy: mashing X to rip the door at (%d,%d) off", pn, (int)R.x, (int)R.y);
+                            else LogDiag("ai: P%d walks to the door at (%d,%d) to eat a sandwich", pn, (int)R.x, (int)R.y);
                         }
                         VPadState w;
                         if (eating) w = out;          // keep the RB/B presses from the pot cycle
@@ -2947,7 +3407,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                             float ax = me.x - R.x; if (fabsf(ax) < 8) ax = (gs.edgesKnown && (gs.edgeL+gs.edgeR)*0.5f < R.x) ? -40.f : 40.f;
                             float ay = me.y - R.y;
                             VPadState w; w.lx = StickTo(ax, 4); w.ly = StickTo(-ay, 2);
-                            if (now - q.ripLogAt > 6000) { q.ripLogAt = now; Log("ai: P%d stays clear of the beefy door at (%d,%d)", pn, (int)R.x, (int)R.y); }
+                            if (now - q.ripLogAt > 6000) { q.ripLogAt = now; LogDiag("ai: P%d stays clear of the beefy door at (%d,%d)", pn, (int)R.x, (int)R.y); }
                             calm();
                             return w;
                         }
@@ -2984,7 +3444,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 }
                 if (magicReady && inCast) {
                     g_lastCastAt = now; a.nextCast = now + 2200; a.qn = 0;
-                    Log("ai: P%d magic on the %s (e_type %d, %d px, mp %d)", pn, weakName, weak->eType, (int)adx, (int)me.magic);
+                    LogDiag("ai: P%d magic on the %s (e_type %d, %d px, mp %d)", pn, weakName, weak->eType, (int)adx, (int)me.magic);
                     Step s[] = { { 0, 0, 255, 0, 0, 120 }, { kPadY, 0, 255, 0, 0, 150 }, { 0, 0, 0, 0, 0, 300 } };
                     Queue(a, s, 3, now); Running(a, now, out); calm(); return out;
                 }
@@ -3029,7 +3489,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                     ULONGLONG dt = now - q.digTapAt;
                     if (dt < 80) w.buttons = kPadB;
                     else if (dt >= 230) q.digTapAt = now;
-                    if (now - q.digLogAt > 2000) { q.digLogAt = now; Log("ai: P%d taps B to finish digging", pn); }
+                    if (now - q.digLogAt > 2000) { q.digLogAt = now; LogDiag("ai: P%d taps B to finish digging", pn); }
                 }
                 q.digPhase = 3; q.digLootUntil = now + 2500;
                 a.qn = 0; calm(); return w;
@@ -3056,14 +3516,14 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 if (!q.digTapAt) q.digTapAt = now;
                 if (now - q.digTapAt < 80) w.buttons = kPadRB;
                 else if (now - q.digTapAt >= 350) q.digTapAt = now;
-                if (now - q.digLogAt > 3000) { q.digLogAt = now; Log("ai: P%d cycles off the shovel; it is not a combat weapon", pn); }
+                if (now - q.digLogAt > 3000) { q.digLogAt = now; LogDiag("ai: P%d cycles off the shovel; it is not a combat weapon", pn); }
                 return w;
             }
 
             int digI = -1; float digD = 1e9f;
             bool wantShovel = false; int shI = -1; float shD = 1e9f;
             if (!busyDig && !foeClose(250)) {
-                if (me.shovel) {
+                if (me.shovel || (gs.arenaBattle && gs.arenaMode == 2)) {   // v0.7.0 arena treasure gives everyone the shovel
                     for (int i = 0; i < gs.digCount; ++i) {
                         const auto& D = gs.digs[i];
                         if (D.dug || !D.onScreen) continue;
@@ -3090,7 +3550,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             if (wantShovel && shI >= 0) {
                 const auto& S = gs.shovelItems[shI];
                 VPadState w; w.lx = StickTo(S.x - me.x, 6); w.ly = StickTo(-(S.y - me.y), 3);
-                if (now - q.digLogAt > 3000) { q.digLogAt = now; Log("ai: P%d walks to a shovel at (%d,%d)", pn, (int)S.x, (int)S.y); }
+                if (now - q.digLogAt > 3000) { q.digLogAt = now; LogDiag("ai: P%d walks to a shovel at (%d,%d)", pn, (int)S.x, (int)S.y); }
                 calm(); return w;
             }
             if (digI >= 0) {
@@ -3111,7 +3571,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                     if (lined && fabsf(tx - me.x) < 10 && me.facing != want && me.facing != 0)
                         { w.lx = (SHORT)(want * 20000); w.ly = 0; }
                     q.digPhase = 1; q.digTapAt = 0; q.digPresses = 0;
-                    if (now - q.digLogAt > 3000) { q.digLogAt = now; Log("ai: P%d walks to the dig spot at (%d,%d)", pn, (int)D.x, (int)D.y); }
+                    if (now - q.digLogAt > 3000) { q.digLogAt = now; LogDiag("ai: P%d walks to the dig spot at (%d,%d)", pn, (int)D.x, (int)D.y); }
                     calm(); return w;
                 }
                 // In the check window: cycle to the shovel, then tap B once to start.
@@ -3122,8 +3582,8 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                     ULONGLONG dt = now - q.digTapAt;
                     if (dt < 80) w.buttons = kPadRB;
                     else if (dt >= 350) { q.digTapAt = now; ++q.digPresses; }
-                    if (q.digPresses >= 8) { Log("ai: P%d couldn't cycle to the shovel (item %d)", pn, me.equipped); q.digPhase = 0; g_digOn[slot] = false; }
-                    if (now - q.digLogAt > 3000) { q.digLogAt = now; Log("ai: P%d switches to the shovel to dig at (%d,%d)", pn, (int)D.x, (int)D.y); }
+                    if (q.digPresses >= 8) { LogDiag("ai: P%d couldn't cycle to the shovel (item %d)", pn, me.equipped); q.digPhase = 0; g_digOn[slot] = false; }
+                    if (now - q.digLogAt > 3000) { q.digLogAt = now; LogDiag("ai: P%d switches to the shovel to dig at (%d,%d)", pn, (int)D.x, (int)D.y); }
                     calm(); return w;
                 }
                 // equipped 2, in position: fresh B edge to enter "dig"
@@ -3132,7 +3592,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
                 ULONGLONG dt = now - q.digTapAt;
                 if (dt < 80) w.buttons = kPadB;
                 else if (dt >= 400) q.digTapAt = now;
-                if (now - q.digLogAt > 2000) { q.digLogAt = now; Log("ai: P%d digs the spot at (%d,%d) with the shovel", pn, (int)D.x, (int)D.y); }
+                if (now - q.digLogAt > 2000) { q.digLogAt = now; LogDiag("ai: P%d digs the spot at (%d,%d) with the shovel", pn, (int)D.x, (int)D.y); }
                 a.qn = 0; calm(); return w;
             }
             if (!me.digging && !me.digMash && q.digPhase != 3) { g_digOn[slot] = false; if (q.digPhase && q.digPhase != 3) q.digPhase = 0; }
@@ -3163,7 +3623,7 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
             if (tgt) {
                 a.nextJumpArrow = now + 4000 + Rand(a) % 2000;
                 SHORT lx = (SHORT)((tgt->x >= me.x ? 1 : -1) * 20000);
-                Log("ai: P%d jump-arrow (A then B in the air) %s", pn, why);
+                LogDiag("ai: P%d jump-arrow (A then B in the air) %s", pn, why);
                 a.qn = 0;
                 Step s[] = {
                     { kPadA, 0, 0, lx, 0, 110 },
@@ -3188,6 +3648,11 @@ static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, U
     return g;
 }
 
-void BotAiResetOv(int slot) { if (slot >= 0 && slot < kBotSlotCount) { g_ov[slot] = Ov(); g_ov4[slot] = Ov4(); g_catClaim[slot] = g_catClaim2[slot] = -1; g_mountClaim[slot] = 0; g_raftClaim[slot] = 0; g_digOn[slot] = false; } }
+void BotAiResetOv(int slot) { if (slot >= 0 && slot < kBotSlotCount) { g_ov[slot] = Ov(); g_ov4[slot] = Ov4(); g_loot[slot] = LootState(); g_lootClaim[slot] = LootClaim(); g_catClaim[slot] = g_catClaim2[slot] = -1; g_mountClaim[slot] = 0; g_raftClaim[slot] = 0; g_digOn[slot] = false; } }
 
 } // namespace castlebots
+
+namespace castlebots {
+bool BoomerangTargetOk(const GsThing& e, const GsPlayer& me) { return BoomTargetOkI(e, me); }
+bool BoomerangAirNear(const GameSnapshot& gs, const GsPlayer& me) { return BoomAirNearI(gs, me); }
+}

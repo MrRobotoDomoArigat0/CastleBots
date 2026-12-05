@@ -61,6 +61,13 @@ bool InputBlockFilterMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR: case WM_UNICHAR:
         return InputBlockActive();
+    // v0.7.1: mouse messages too while the Castle Bots menu is open. The game makes the keyboard/mouse pad (pad 3,
+    // where the P4 bot's controller sits) the menus' primary pad on any mouse move/click, which locked the human's
+    // controller out of the title menu after clicking bot toggles.
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK: case WM_MOUSEWHEEL: case 0x020E /* WM_MOUSEHWHEEL */:
+        return g_BotConfig.menuOpen;
     }
     return false;
 }

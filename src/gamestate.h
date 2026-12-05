@@ -65,6 +65,15 @@ struct GsPlayer {
     bool  antlion = false;
     bool  captor = false;
     float captorX = 0, captorY = 0;
+    // v0.7.0
+    bool  boomerang = false;    // hud_pt.item_unlocks[3] (boomerang, equippeditem 3)
+    bool  horn = false;         // hud_pt.item_unlocks[6] (horn, equippeditem 6)
+    bool  frozen = false;       // player clip 84 "freeze" / 85 "freeze_beefy": body frames 8..16 advance only on alternating
+                                // stick R,L,R,L (Key.isDown), like the antlion; frame 17 f_EndFrozen
+    int   flag = 0;             // player.flag (arena team colour, AMENU Y cycles it 2..6)
+    bool  boomOut = false;      // player.boomeranged: its boomerang is in flight (can't throw another)
+    bool  grappling = false;    // v0.7.2 player.grappler set: beefy-vs-beefy grapple (PLAYER frame 154, f_GrappleMash: mash any button)
+    float arrowSpeed = 0;       // v0.7.2 player.arrow_speed_x (21 + 1.15*agility): px/frame of its bow arrows (flight ~19 frames)
 };
 
 // v0.6.2 mounts: game["horse"+i] / ["mount2".."mount4"+i] (f_MakeHorse / f_MakeMount2..4). Ridden when some player's (or
@@ -89,6 +98,7 @@ struct GsThing {            // enemy, pickup or breakable
     int   kind = 0;         // pickups: item_type; breakables: 1 prop (barrel/round table/chair), 2 grass, 3 gate (log/wood/stone door), 4 dummy, 5 boss chest, 6 small chest (v0.6.2), 7 statue (f_SetGeneral hp<=9 / f_SetTombstone); enemies: 0
     float w = 0;            // grass: half width (hit if attack box overlaps x-w..x+w)
     int   weaponType = 0;   // pickups with item_type 10/14 (weapon)
+    int   gem = 0;          // v0.7.2d: pickups with item_type 9: gem_type 1..13 (gold value 5 + gem_type; 12/13 = 1)
     bool  onScreen = false;
     // v0.6.0 hit geometry (MAIN f_MeleeCheckHit / f_PunchHit object loop)
     float hitX = 0, hitW = 0;   // enemies: x + zone._x*(_xscale/100), half width w; objects: hitzone.x / hitzone.w
@@ -136,6 +146,7 @@ struct GsHud {               // _root.hudN (in-level player HUD; empty ones show
     bool hasPlayer = false;  // player_pt set
     int  frame = 0;          // _currentframe
     int  profile = 0;        // profile._currentframe while selecting (1..4 = Green/Red/Blue/Orange)
+    bool active = false;     // v0.7.0: _root.hudN.active (joined), for the world map / arena menu
 };
 
 // End-of-stage level-up stat screen (MAP / MAP_NEW f_InitStatScreen / f_StatScreen): one player at a time
@@ -186,7 +197,7 @@ struct GsRack {
 struct GsDoor { int kind = 0; float x = 0, y = 0, w = 0, h = 0; bool open = false; int num = 0; };
 enum { kGsMaxDoors = 8 };
 enum { kGsMaxDigs = 16 };
-enum { kGsMaxEnemies = 48, kGsMaxPickups = 24, kGsMaxBreakables = 96 };
+enum { kGsMaxEnemies = 48, kGsMaxPickups = 64, kGsMaxBreakables = 96 };
 
 struct GameSnapshot {
     DWORD tick = 0;              // GetTickCount when taken (0 = never)
@@ -252,7 +263,7 @@ struct GameSnapshot {
     // blockable (unblockable false, not splashattack) ones. A player blocks one when blocking and facing it
     // (f_ProjectileHit: speed_x <= 0 and _xscale > 0, or speed_x >= 0 and _xscale < 0); it hits when |y - p.y| < 10 and
     // |x - p.x| < width/2. vx = px per second (measured between snapshots; first sighting speed_x * 30).
-    int   projCount = 0; struct { float x, y, vx, w; int type; bool poison; } projs[kGsMaxProjs] = {};
+    int   projCount = 0; struct { float x, y, vx, w; int type; bool poison; int owner; } projs[kGsMaxProjs] = {};   // owner: player_num of a player's arrow (arena), 0 otherwise
     // LEVEL58 factory hazards (also used if the clips appear on another level).
     // industrial_poison: f_Shoot(..., "industrial_poison", 40-90, ±12, 0, 0) from pipe emitters
     // (LEVEL58 DefineSprite_258, f_AddNeutral, shoots left at -12, 60/90 dmg) and from Industrialists
@@ -308,12 +319,61 @@ struct GameSnapshot {
     // Clips with geyser=true on p_game. Erupting when the fire child named "zone" is placed
     // (enterFrame: f_FireBurn(_parent)): |dy|<10 and |dx|<zone._width/2, 5 dmg + juggle + fire_timer.
     int   geyserCount = 0; struct { float x, y, halfW; int frame; bool erupting; } geysers[24] = {};
+    // v0.7.0 world map (MAP / MAP_NEW): the shared map cursor "zone" (a grandchild of _root.loader.map) has `goal`
+    // (the node it is heading to / standing on) and c1..c4 icons. f_Guy: when f_Goal (cursor _x/_y == goal _x/_y) and
+    // zone.action, each active hud's accept (PC: button_jump = A) on a fresh edge toggles zone["c"+hud].insane on the
+    // node named "insane" (node103); when every active hud's icon is insane -> zone.selected. A second press toggles OFF,
+    // and A on any other node selects that level, so bots press exactly once and only on the insane node.
+    bool  mapKnown = false;     // world map cursor found
+    bool  mapAtGoal = false;    // cursor is standing on its goal node (f_Goal)
+    bool  mapAction = false;    // zone.action (accept presses are read)
+    bool  mapGoalInsane = false;// cursor's goal is the Insane node (node103: clip identity, ntext 374, or name "insane")
+    int   mapInsaneHow = 0;     // v0.7.2b: 1 node103 clip, 2 ntext 374, 3 name string, 0 not on it
+    int   mapGoalText = -1, mapGoalLevel = -1;   // goal.ntext / goal.level (diagnostics)
+    bool  mapSelected = false;  // zone.selected
+    bool  mapIconInsane[4] = {};// zone["c"+hud].insane for hud 1..4
+    // v0.7.0 arena select menu (AMENU): _root.loader.stats1["hud"+n].currentslot (1..player_arenas = 5), up/down move,
+    // button_accept toggles hud.arenaselected / hud.finished. Slot k -> arena_mode k-1: 1 melee, 2 quickdraw,
+    // 3 treasure, 4 beefy, 5 = exit to the lobby.
+    bool  arenaMenu = false;
+    int   arenaSlot[4] = {};    // per hud 1..4
+    bool  arenaSel[4] = {};     // hud.arenaselected
+    // v0.7.0 arena battles (LEVEL24/46/47/48/49, _root.arenabattle). p_game.specialmode: 0 melee, 1 quickdraw,
+    // 2 treasure, 3 beefy.
+    int   mapScan = 0;          // v0.7.2 world map reading: 0 not tried, 1 no loader.map, 2 map clip but no cursor, 3 cursor without goal, 4 ok
+    int   mapNodes = 0;         // clips scanned looking for the cursor
+    bool  arenaBattle = false;
+    int   arenaMode = -1;       // -1 unknown
+    int   chickenCount = 0; struct { float x, y; bool active; } chickens[6] = {};
+    // v0.7.0 horn spots: p_game.mud (LEVEL20 Hawkster hut, LEVEL31 top of Snow World) and p_game.bossdoor1 (LEVEL45
+    // Flooded Temple entrance; opened by the horn on frame 37 of PLAYER "horn").
+    bool  mudKnown = false; float mudX = 0, mudY = 0, mudW = 0, mudH = 0;
+    bool  bossDoorKnown = false; bool bossDoorClosed = false; float bossDoorX = 0, bossDoorY = 0;
+    int   hawksterFound = -1;   // p_game.hawksterfound (LEVEL31): 1 found, 0 not, -1 unknown
+    // v0.7.0 Back Off Barbarian (separate movie backoffb.cok6, _root.o_game).
+    bool  bob = false;
+    int   bobState = -1;        // o_game.n_gameState
+    bool  bobStarted = false, bobOver = false;
+    int   bobMinX = 0, bobMinY = 0, bobW = 0, bobH = 0;
+    static const int kBobMaxTiles = 20 * 20;
+    unsigned char bobBlocked[400] = {};   // 1 = no tile or b_hasCollision
+    unsigned char bobButton[400] = {};    // tile.n_button (0..3): which button hops there (Y, B, A, X)
+    unsigned char bobLava[400] = {};      // tile graphic frame 7 = lava
+    struct BobActor { bool used = false, player = false, enemy = false, moving = false; int port = -1; int tx = 0, ty = 0; int ptx = 0, pty = 0; bool prev = false; };
+    BobActor bobActors[32];
+    int   bobActorCount = 0;
+    bool  bobPotion = false; int bobPotionX = 0, bobPotionY = 0;   // extra-life potion on the board
+    bool  bobPotionOk = false;  // v0.7.2: the potion's tile could be read (pickup is the only item in Back Off Barbarian)
+    float bobPotionLife = -1;   // seconds left on the potion (f_lifeTimer), -1 unknown
 };
 
 // Install the script-thread hook (call from the first EndScene, after RTTI init).
 void GameStateInstall();
 // Read the game state if due (call once per frame from EndScene, the game's main thread).
 void GameStateTick();
+void GameStateRelock(const char* why);   // v0.7.2e: forget the cached game movie / names index and find it again (next tick)
+void GameStateTestRelock(const char* why);
+unsigned long GameStateNamesDone();
 bool GameStateCharOffered(int gameId);   // true if offered at character select (or not known yet)
 bool GameStateOfferedKnown();
 bool GameStateDisabled();           // reading switched off (hook missing or circuit breaker tripped)
@@ -326,6 +386,16 @@ bool GameUiBlocked(bool inLevel, const char** why);
 void GameStateTestSetApp(void* app);   // tests only: fake engine app object
 // Pad index (0..3) that opened the pause menu (GameManager+0x118), or -1 when not paused / unknown.
 int  GameUiPauseOwnerPad();
+int  GameUiExitFlag();   // v0.7.2c: native g_bExitGame (app+0x814 key 0x113): 1 after quitting to the title menu, -1 unreadable
+// v0.7.1
+int  GameUiMapFlag();                   // v0.7.2 native g_bMap: 1 world map / character select, 0 not, -1 unknown
+int  GameUiMenuFlag();                  // v0.7.2 native g_bMenu
+void GameStateTestSetMapFlags(int map, int menu);
+int  GameUiLobbyFlag();                 // native g_bInLobby: 1 character select, 0 not, -1 unknown
+void GameStateTestSetLobbyFlag(int v);  // tests only
+int  PrimaryPadFix(int cur, const bool connected[4], const bool isBot[4]);   // pad to switch to, -1 = leave it
+void GuardPrimaryPad();                 // game thread: keep the menus' primary pad on a human controller
+void GameStateTestSetPrimaryMgr(void* mgr);   // tests only
 void GameStateTestSetMgr(void* mgr);   // tests only: fake GameManager
 // Weapon stats from the game's f_WeaponStats table (weapon id 1..86). Returns false if unknown.
 bool WeaponStats(int weaponId, int& strength, int& defense, int& magic, int& agility, int& minLevel);

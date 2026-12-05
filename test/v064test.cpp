@@ -12,7 +12,7 @@
 #include "xinput_virtual.h"
 using namespace castlebots;
 
-struct Pl { float x, y; ULONGLONG airUntil = 0; DWORD horse = 0; bool chase = false; float hp = 100; int pots = 0, item = 1, bombs = 0, gold = 0, beefies = 0, weapon = 1, lvl = 5; bool bat = false; int facing = 1; bool blob = false, beefy = false, ripping = false, catapulted = false, onCatapult = false; int launched = 0; bool shovel = false, digging = false, digMash = false; int clipFrame = 1, bodyFrame = 0; ULONGLONG digAt = 0; bool antlion = false; float captorX = 0, captorY = 0; int wormStage = 0; ULONGLONG wormAt = 0; };
+struct Pl { float x, y; ULONGLONG airUntil = 0; DWORD horse = 0; bool chase = false; float hp = 100; int pots = 0, item = 1, bombs = 0, gold = 0, beefies = 0, weapon = 1, lvl = 5; bool bat = false; int facing = 1; bool blob = false, beefy = false, ripping = false, catapulted = false, onCatapult = false; int launched = 0; bool shovel = false, digging = false, digMash = false; int clipFrame = 1, bodyFrame = 0; ULONGLONG digAt = 0; bool antlion = false; float captorX = 0, captorY = 0; int wormStage = 0; ULONGLONG wormAt = 0; bool boom = false, horn = false; };
 static Pl P[4];
 struct Rf { float x, y; DWORD ptr; int rider = -1; };
 static Rf R[4]; static int nR;
@@ -68,7 +68,7 @@ static GameSnapshot Snap(int bots) {
     for (int i = 0; i <= bots; ++i) { auto& p = gs.players[i]; const Pl& s = P[i];
         p.present = true; p.alive = true; p.health = s.hp; p.healthMax = 100; p.magic = 100; p.magicMax = 100; p.num = i + 1; p.port = i + 1;
         p.x = s.x; p.y = s.y; p.bodyY = now < s.airUntil ? -60 : 0; p.jumping = now < s.airUntil; p.facing = s.facing; p.level = s.lvl; p.weapon = s.weapon; p.human = true;
-        p.horsePtr = s.horse; p.horseChase = s.chase; p.horseType = s.horse ? 1 : 0; p.potions = s.pots; p.equipped = s.item; p.bombs = s.bombs; p.gold = s.gold; p.beefies = s.beefies; p.bow = true;
+        p.horsePtr = s.horse; p.horseChase = s.chase; p.horseType = s.horse ? 1 : 0; p.potions = s.pots; p.equipped = s.item; p.bombs = s.bombs; p.gold = s.gold; p.beefies = s.beefies; p.bow = true; p.boomerang = s.boom; p.horn = s.horn;
         p.batHead = s.bat; p.clipFrame = s.antlion ? 163 : (s.bat ? 189 : (s.blob ? 187 : (s.digging ? (s.digMash || s.bodyFrame >= 34 ? 119 : 118) : (s.clipFrame ? s.clipFrame : 1))));
         p.blobbed = s.blob; p.beefy = s.beefy; p.ripping = s.ripping; p.catapulted = s.catapulted || s.launched != 0; p.onCatapult = s.onCatapult;
         p.shovel = s.shovel; p.bodyFrame = s.bodyFrame; p.digging = s.digging; p.digMash = s.digMash;
@@ -195,7 +195,7 @@ static Pr Step(int k, const VPadState& s) {
                  && !b.horse && !b.beefy && now >= b.airUntil && fabsf(CP[i].x - b.x) < 30 && fabsf(CP[i].y - b.y) < 10) {
             CP[i].who = k + 2; b.onCatapult = true; printf("[sim] %6llu P%d is on catapult %d (waiting for X to fire)\n", now, k + 2, i); }
     }
-    if (r.RB) { int it[6] = { 1, 4, 9 }; int n = 3; if (b.shovel) it[n++] = 2; if (b.bombs > 0) it[n++] = 8; if (b.beefies > 0) it[n++] = 11; int j = 0; while (j < n && it[j] != b.item) ++j; b.item = it[(j + 1) % n]; }
+    if (r.RB) { int it[8] = { 1, 4, 9 }; int n = 3; if (b.boom) it[n++] = 3; if (b.horn) it[n++] = 6; if (b.shovel) it[n++] = 2; if (b.bombs > 0) it[n++] = 8; if (b.beefies > 0) it[n++] = 11; int j = 0; while (j < n && it[j] != b.item) ++j; b.item = it[(j + 1) % n]; }
     if (r.B && b.item == 9 && b.pots > 0) { --b.pots; b.hp = 100; printf("[sim] %6llu P%d drinks\n", now, k + 2); }
     if (r.B && b.item == 11 && b.beefies > 0 && !b.beefy) { --b.beefies; b.beefy = true; printf("[sim] %6llu P%d eats a sandwich\n", now, k + 2); }
     // Shovel: B on the ground starts "dig"; f_ShovelCheck (|dy|<10, 0..40 px in front) goes to "dig2".
@@ -1196,6 +1196,29 @@ static int Main2(const char* scen) {
         }
         Check(digFinishes == 1 && DG[0].dug, "the spot was dug once");
 
+        printf("== dig (v0.7.2 regression): bow + boomerang + horn unlocked, two X spots back to back; item rules must not get in the way\n");
+        Reset(1); level = 41;
+        P[0].x = 500; P[0].y = 300;
+        P[1].x = 480; P[1].y = 300; P[1].facing = 1; P[1].item = 1; P[1].shovel = true; P[1].boom = true; P[1].horn = true;
+        nDG = 2; DG[0] = Dig(); DG[0].x = 560; DG[0].y = 300; DG[1] = Dig(); DG[1].x = 700; DG[1].y = 300;
+        {
+            int rb = 0; WORD pv = 0; bool boomOrHornB = false;
+            gs = Snap(1);
+            for (int f = 0; f < 1100; ++f, now += 16) {
+                if (f % 2 == 0) gs = Snap(1);
+                VPadState v = BotAiTick(0, 1, gs, now);
+                if ((v.buttons & kPadRB) && !(pv & kPadRB)) ++rb;
+                if ((v.buttons & kPadB) && !(pv & kPadB) && (P[1].item == 3 || P[1].item == 6)) boomOrHornB = true;
+                pv = v.buttons;
+                Step(0, v);
+            }
+            printf("  dug %d of 2, RB presses %d, item now %d\n", digFinishes, rb, P[1].item);
+            Check(digFinishes == 2 && DG[0].dug && DG[1].dug, "dug both X spots back to back (no item cooldown on the shovel)");
+            Check(!boomOrHornB, "never threw the boomerang or blew the horn while digging");
+            Check(rb <= 24, "no runaway RB cycling around the dig");
+            Check(P[1].item == 1, "back on the bow after digging");
+        }
+
         printf("== dig: close fight, bot cycles off the shovel and does not swing it\n");
         Reset(1); level = 41;
         P[0].x = 500; P[0].y = 300;
@@ -1295,24 +1318,24 @@ static int Main2(const char* scen) {
     if (Run(scen, "roster")) {
         printf("== roster: custom / downloaded characters (ids 33+) appear in the picker with their real names\n");
         // Fake Steam tree: <root>\Steam\steamapps\common\CastleCrashers (game), \userdata\42\204360\remote\ccpbp_config.dat,
-        // game\data\pbplocal\customlocal\pbp.xml, steamapps\workshop\content\204360\1000000001\WorkshopKnight
+        // game\data\pbplocal\aliceblue\pbp.xml, steamapps\workshop\content\204360\3750412886\BLACK KNIGHT
         char root[MAX_PATH]; GetCurrentDirectoryA(MAX_PATH, root); strcat(root, "\\_roster_test");
         char game[MAX_PATH], steam[MAX_PATH], b[MAX_PATH];
         wsprintfA(steam, "%s\\Steam", root); wsprintfA(game, "%s\\steamapps\\common\\CastleCrashers", steam);
         const char* dirs[] = { "", "\\steamapps", "\\steamapps\\common", "\\steamapps\\common\\CastleCrashers", "\\steamapps\\common\\CastleCrashers\\data",
-            "\\steamapps\\common\\CastleCrashers\\data\\pbplocal", "\\steamapps\\common\\CastleCrashers\\data\\pbplocal\\customlocal",
-            "\\steamapps\\workshop", "\\steamapps\\workshop\\content", "\\steamapps\\workshop\\content\\204360", "\\steamapps\\workshop\\content\\204360\\1000000001",
+            "\\steamapps\\common\\CastleCrashers\\data\\pbplocal", "\\steamapps\\common\\CastleCrashers\\data\\pbplocal\\aliceblue",
+            "\\steamapps\\workshop", "\\steamapps\\workshop\\content", "\\steamapps\\workshop\\content\\204360", "\\steamapps\\workshop\\content\\204360\\3750412886",
             "\\userdata", "\\userdata\\42", "\\userdata\\42\\204360", "\\userdata\\42\\204360\\remote" };
         CreateDirectoryA(root, nullptr); CreateDirectoryA(steam, nullptr);
         for (const char* d : dirs) { wsprintfA(b, "%s%s", steam, d); CreateDirectoryA(b, nullptr); }
         auto put = [&](const char* rel, const char* text) { wsprintfA(b, "%s%s", steam, rel); HANDLE h = CreateFileA(b, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             DWORD w; WriteFile(h, text, (DWORD)strlen(text), &w, nullptr); CloseHandle(h); };
         put("\\userdata\\42\\204360\\remote\\ccpbp_config.dat",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<data>\n    <savesmap>\n        <save slot=\"1\">\n            <local>customlocal</local>\n        </save>\n"
-            "        <save slot=\"2\">\n            <id>1000000001</id>\n        </save>\n    </savesmap>\n    <activelist>\n        <local>customlocal</local>\n        <id>1000000001</id>\n    </activelist>\n</data>\n");
-        put("\\steamapps\\common\\CastleCrashers\\data\\pbplocal\\customlocal\\pbp.xml",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<character displayname=\"CustomKnight\">\n    <magictype>33</magictype>\n</character>\n");
-        put("\\steamapps\\workshop\\content\\204360\\1000000001\\WorkshopKnight", "PKTB");
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<data>\n    <savesmap>\n        <save slot=\"1\">\n            <local>aliceblue</local>\n        </save>\n"
+            "        <save slot=\"2\">\n            <id>3750412886</id>\n        </save>\n    </savesmap>\n    <activelist>\n        <local>aliceblue</local>\n        <id>3750412886</id>\n    </activelist>\n</data>\n");
+        put("\\steamapps\\common\\CastleCrashers\\data\\pbplocal\\aliceblue\\pbp.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<character displayname=\"UNTITLED\">\n    <magictype>33</magictype>\n</character>\n");
+        put("\\steamapps\\workshop\\content\\204360\\3750412886\\BLACK KNIGHT", "PKTB");
 
         // 1) before character select was read: ids come from the files
         GameStateTestSetOffered(nullptr, false);
@@ -1320,8 +1343,8 @@ static int Main2(const char* scen) {
         printf("  from files: %d characters; 33='%s' 34='%s'\n", GameRosterCount(), GameRosterCount() > 32 ? GameRosterName(32) : "-", GameRosterCount() > 33 ? GameRosterName(33) : "-");
         Check(GameRosterCount() == 34, "counter total is 34 (32 built-in + 2 custom) from the files");
         Check(GameCharIdForMenuIndex(32) == 33 && GameCharIdForMenuIndex(33) == 34, "custom entries map to game ids 33 and 34");
-        Check(!strcmp(GameRosterName(32), "CustomKnight"), "local Character Creator character is named from pbp.xml displayname");
-        Check(!strcmp(GameRosterName(33), "WorkshopKnight"), "workshop character is named from its content file");
+        Check(!strcmp(GameRosterName(32), "UNTITLED"), "local Character Creator character is named from pbp.xml displayname");
+        Check(!strcmp(GameRosterName(33), "BLACK KNIGHT"), "workshop character is named from its content file");
         Check(!strcmp(GameRosterName(1), "Red Knight") && GameCharIdForMenuIndex(1) == 2, "built-ins unchanged (Red Knight = id 2)");
         Check(GameCharIdForMenuIndex(27) == 31 && GameCharIdForMenuIndex(31) == 32, "built-in id table unchanged (Hatty = 31, Paint Junior = 32)");
 
@@ -1339,7 +1362,7 @@ static int Main2(const char* scen) {
         // 3) a bot slot can be pointed at a custom character and the nav goes to it
         GameStateTestSetOffered(off, true);
         Reset(1);
-        g_BotConfig.slot[0].character = 32;   // 'CustomKnight' (id 33)
+        g_BotConfig.slot[0].character = 32;   // 'UNTITLED' (id 33)
         Check(GameCharIdForMenuIndex(g_BotConfig.slot[0].character) == 33, "bot slot 1 selects game id 33");
         g_BotConfig.slot[0].character = 0;
         GameStateTestSetOffered(nullptr, false);

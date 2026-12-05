@@ -31,6 +31,7 @@ static volatile LONG g_xinputToPad[4] = { -1, -1, -1, -1 };
 
 static const WORD kGameA = 0x2000;
 static volatile LONG g_humanA = 0;
+static DWORD g_humanABlockedAt = 0;   // v0.7.2e: last tick the F7 menu was open (InputBlockActive)
 long GameHumanAPresses() { return g_humanA; }
 struct PadNow { WORD buttons; BYTE stick; bool connected, bot, keyboard; };
 static PadNow g_padNow[4];
@@ -54,7 +55,7 @@ static WORD g_kbLogButtons = 0xffff; static BYTE g_kbLogStick = 0xff;
 
 static void KeyboardRoute(int idx, BYTE* p) {
     void* kb = *(void**)(p + kPadKeyboard);
-    if (!g_kbDev && kb) { g_kbDev = kb; g_kbHome = idx; Log("input: keyboard is on port %d (left there, like the unmodded game)", idx + 1); }
+    if (!g_kbDev && kb) { g_kbDev = kb; g_kbHome = idx; LogDiag("input: keyboard is on port %d (left there, like the unmodded game)", idx + 1); }
 }
 
 static void __fastcall hkSample(void* self, void* edx, int arg) {
@@ -68,7 +69,7 @@ static void __fastcall hkSample(void* self, void* edx, int arg) {
         WORD kb = *(WORD*)(k + 0x20); BYTE ks = k[0x22];
         if (kb != g_kbLogButtons || ks != g_kbLogStick) {
             g_kbLogButtons = kb; g_kbLogStick = ks;
-            if (kb || ks) Log("input: keyboard while paused: buttons 0x%04x stick 0x%02x -> port %d (pad now 0x%04x/0x%02x)",
+            if (kb || ks) LogDiag("input: keyboard while paused: buttons 0x%04x stick 0x%02x -> port %d (pad now 0x%04x/0x%02x)",
                               kb, ks, idx + 1, *(WORD*)(p + kPadButtons), p[kPadStick]);
         }
     }
@@ -92,17 +93,22 @@ static void __fastcall hkSample(void* self, void* edx, int arg) {
     if (drv != s.driver || conn != s.connected) {
         char xi[16] = "";
         if (xidx >= 0) wsprintfA(xi, " xinput#%d", xidx);
-        Log("diag: game pad %d (port %d): driver %p %s%s, connected=%d%s", idx, idx + 1, drv,
+        LogDiag("diag: game pad %d (port %d): driver %p %s%s, connected=%d%s", idx, idx + 1, drv,
             cls ? cls : (drv ? "(unknown class)" : "(none)"), xi,
             conn, *(void**)(p + kPadKeyboard) ? " +keyboard" : "");
-        if (botSlot >= 0) Log("diag:   -> this is the P%d bot's virtual controller", botSlot + 2);
+        if (botSlot >= 0) LogDiag("diag:   -> this is the P%d bot's virtual controller", botSlot + 2);
         s.driver = drv; s.connected = conn;
     }
     // Human A presses (game bit 0x2000 = A, seen from the bots' own A taps): a cheap lock-in signal
     // for the bots when the Flash state isn't available.
+    // v0.7.2e: never while the F7 menu is open or for 300 ms after it closed (Enter / A presses used on the menu were counted as
+    // "the human pressed A" and made the bots lock in / copy it). Only the human's pad as the game itself sees it counts.
+    bool humanNow = HumanInputCounts(InputBlockActive(), GetTickCount(), g_humanABlockedAt);
     if (botSlot < 0 && conn && (buttons & kGameA) && !(s.buttons & kGameA)) {
-        InterlockedIncrement(&g_humanA);
-        Log("diag: pad %d (human) pressed A (%ld so far)", idx, g_humanA);
+        if (humanNow) {
+            InterlockedIncrement(&g_humanA);
+            LogDiag("diag: pad %d (human) pressed A (%ld so far)", idx, g_humanA);
+        } else LogDiag("diag: pad %d pressed A while the Castle Bots menu was open (or just closed); not counted", idx);
     }
     if (buttons != s.buttons || stick != s.stick) {
         bool logBot = false;
@@ -112,9 +118,9 @@ static void __fastcall hkSample(void* self, void* edx, int arg) {
             logBot = ++s.botLogs <= 20;
         }
         if (logBot || (botSlot < 0 && s.changes < 40))   // human pads: first 40 changes
-            Log("diag: pad %d input buttons=0x%04x stick=0x%02x%s", idx, buttons, stick,
+            LogDiag("diag: pad %d input buttons=0x%04x stick=0x%02x%s", idx, buttons, stick,
                 botSlot >= 0 ? " (bot)" : "");
-        if (botSlot < 0 && ++s.changes == 40) Log("diag: pad %d: further human input changes not logged", idx);
+        if (botSlot < 0 && ++s.changes == 40) LogDiag("diag: pad %d: further human input changes not logged", idx);
     }
     s.buttons = buttons; s.stick = stick;
 }

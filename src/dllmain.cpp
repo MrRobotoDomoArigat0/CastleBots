@@ -3,6 +3,7 @@
 #include "log.h"
 #include "hooks.h"
 #include "xinput_virtual.h"
+#include "botini.h"
 
 HMODULE g_selfModule = nullptr;
 
@@ -10,6 +11,7 @@ using namespace castlebots;
 
 static DWORD WINAPI InitThread(LPVOID) {
     Log("init thread started");
+    BotIniLoad();   // v0.7.0 castlebots.ini next to castle.exe
     // Virtual controllers first (system DLL, safe before the exe is unpacked). With every bot
     // OFF these hooks only pass calls through.
     if (!InstallXInputHooks())
@@ -27,7 +29,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         LogInit();
         char exe[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        Log("==== Castle Bots v0.6.9 (by MrRobotoDomoArigato) attached to '%s' (pid %lu) ====",
+        Log("==== Castle Bots v0.7.2 (2026-12-04) (by MrRobotoDomoArigato) attached to '%s' (pid %lu) ====",
             exe, (unsigned long)GetCurrentProcessId());
         // No heavy work under the loader lock: do everything in a worker thread.
         HANDLE t = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);

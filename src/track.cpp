@@ -62,12 +62,12 @@ void TrackTick(const GameSnapshot& gs, unsigned long long now) {
         char stick[40] = "";
         if (haveX) snprintf(stick, sizeof(stick), " stick %+d,%+d", (int)x.lx / 328, (int)x.ly / 328);   // percent
         if (pl)
-            Log("track: pad %d%s [%s]%s game 0x%04x/0x%02x | P%d (%d,%d) h %d hp %d mp %d lvl %d weapon %d face %+d%s%s%s%s%s cam %d",
+            LogDiag("track: pad %d%s [%s]%s game 0x%04x/0x%02x | P%d (%d,%d) h %d hp %d mp %d lvl %d weapon %d face %+d%s%s%s%s%s cam %d",
                 pad, kb ? " (kbd)" : "", names, stick, gb, gst, pl->num, (int)pl->x, (int)pl->y, (int)pl->bodyY, (int)pl->health,
                 (int)pl->magic, pl->level, pl->weapon, pl->facing, pl->alive ? "" : " DOWN", pl->jumping ? " jumping" : "",
                 pl->blocking ? " blocking" : "", pl->punching ? " punching" : "", pl->magicMode ? " magic" : "", (int)gs.gameX);
         else
-            Log("track: pad %d%s [%s]%s game 0x%04x/0x%02x | no player with port %d", pad, kb ? " (kbd)" : "", names, stick, gb, gst, pad + 1);
+            LogDiag("track: pad %d%s [%s]%s game 0x%04x/0x%02x | no player with port %d", pad, kb ? " (kbd)" : "", names, stick, gb, gst, pad + 1);
     }
 }
 

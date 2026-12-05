@@ -28,7 +28,7 @@ for f in "$TP/imgui/imgui.cpp" "$TP/imgui/imgui_draw.cpp" "$TP/imgui/imgui_table
          "$TP/imgui/backends/imgui_impl_dx9.cpp" "$TP/imgui/backends/imgui_impl_win32.cpp"; do
   o="$OBJ/ig_$(basename "${f%.cpp}").o"; $CXX $CXXFLAGS -w -c "$f" -o "$o"; objs+=("$o")
 done
-for f in dllmain proxy hooks menu log mhutil xinput_virtual rtti gamediag bots botai track inputblock gamestate; do
+for f in dllmain proxy hooks menu log mhutil xinput_virtual rtti gamediag bots botai track inputblock gamestate botini botmenu; do
   $CXX $CXXFLAGS -c "$SRC/$f.cpp" -o "$OBJ/$f.o"; objs+=("$OBJ/$f.o")
 done
 

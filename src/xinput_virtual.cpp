@@ -160,26 +160,16 @@ void VPadSetConnected(int slot, bool connected) {
     EnterCriticalSection(&g_lock);
     VPad& p = g_pad[slot];
     if (connected && !p.connected) {
-        // Keep the old index if it is still free of a real controller (so the game's pad that
-        // claimed it gets it back); otherwise pick the highest free index (3, 2, 1, 0), which
-        // keeps low indices for real controllers Windows may assign later.
-        bool keep = false;
-        if (p.index >= 0) {
+        // v0.7.2d: deterministic index, P2 -> XInput 1, P3 -> 2, P4 -> 3 (see VPadPickIndex). The game seats players by
+        // ascending XInput index, so this keeps the seats equal to the F7 slots even after it re-enumerates. (Before, the
+        // bots took the highest free index first: P2 got 3 and P4 got 1, so a re-seat swapped P2 and P4.)
+        bool taken[4] = {}, real[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            for (int o = 0; o < kBotSlotCount; ++o) if (o != slot && g_pad[o].index == i) taken[i] = true;
             XState st = {};
-            keep = (OwnerOf(p.index) < 0) && CallRealGetState(oGetState, p.index, &st) != ERROR_SUCCESS;
+            real[i] = !taken[i] && CallRealGetState(oGetState, i, &st) == ERROR_SUCCESS;
         }
-        if (!keep) {
-            p.index = -1;
-            for (int i = 3; i >= 0; --i) {
-                bool used = false;
-                for (int s = 0; s < kBotSlotCount; ++s) if (s != slot && g_pad[s].index == i) used = true;
-                if (used) continue;
-                XState st = {};
-                if (CallRealGetState(oGetState, i, &st) == ERROR_SUCCESS) continue;  // real pad there
-                p.index = i;
-                break;
-            }
-        }
+        p.index = VPadPickIndex(slot, taken, real);
         if (p.index < 0) {
             Log("xinput: P%d bot: no free XInput slot (4 controllers in use); bot stays unplugged", slot + 2);
         } else {

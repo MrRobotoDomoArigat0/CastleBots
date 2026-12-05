@@ -38,6 +38,7 @@ int main() {
             bool pressX = (s.buttons & kPadX) && !(prev[k].buttons & kPadX);
             if (s.lx > 16000) bx[k] += 4; else if (s.lx < -16000) bx[k] -= 4;
             if (s.ly > 16000) by[k] -= 2; else if (s.ly < -16000) by[k] += 2;
+            if (pressX && getenv("TRACE")) printf("[trace] %5lu P%d X at x %.0f y %.0f mode %d\n", (unsigned long)(now - t0), k + 2, bx[k], by[k], BotAiMode(k));
             if (pressX && bx[k] > 120 && by[k] < 300) {       // f_CheckGetWeapon: nearest wall weapon within 50 px
                 int best = 0; float bd = 50;
                 for (int id = 2; id <= lastId; ++id) { float d = fabsf(rackX(id) - bx[k]); if (d < bd) { bd = d; best = id; } }

@@ -67,7 +67,7 @@ PFN_CreateDevice oCreateA = nullptr, oCreateW = nullptr;
 struct EnumCtx { PFN_EnumCb cb; void* ref; bool wide; int n; };
 
 void LogGuid(const char* what, const GUID& g) {
-    Log("dinput: %s {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", what, (unsigned long)g.Data1, g.Data2, g.Data3,
+    LogDiag("dinput: %s {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", what, (unsigned long)g.Data1, g.Data2, g.Data3,
         g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
 }
 
@@ -80,7 +80,7 @@ BOOL CALLBACK EnumThunk(const void* inst, void* ref) {
     char name[128] = {};
     if (c->wide) WideCharToMultiByte(CP_ACP, 0, (const wchar_t*)(b + 40 + 260 * 2), -1, name, sizeof(name) - 1, nullptr, nullptr);
     else lstrcpynA(name, (const char*)(b + 40 + 260), sizeof(name));
-    Log("dinput: device %d: '%s' type 0x%08lx VID_%04X PID_%04X", ++c->n, name, (unsigned long)devType,
+    LogDiag("dinput: device %d: '%s' type 0x%08lx VID_%04X PID_%04X", ++c->n, name, (unsigned long)devType,
         (unsigned)(prod.Data1 & 0xFFFF), (unsigned)(prod.Data1 >> 16));
     return c->cb ? c->cb(inst, c->ref) : TRUE;
 }
@@ -89,7 +89,7 @@ HRESULT EnumCommon(PFN_EnumDevices orig, bool wide, void* self, DWORD type, PFN_
     if (!g_BotConfig.diagnostics) return orig(self, type, cb, ref, flags);
     EnumCtx c = { cb, ref, wide, 0 };
     HRESULT hr = orig(self, type, EnumThunk, &c, flags);
-    Log("dinput: EnumDevices(type %lu, flags 0x%lx) -> %d device(s), hr 0x%08lx", (unsigned long)type,
+    LogDiag("dinput: EnumDevices(type %lu, flags 0x%lx) -> %d device(s), hr 0x%08lx", (unsigned long)type,
         (unsigned long)flags, c.n, (unsigned long)hr);
     return hr;
 }
@@ -97,12 +97,12 @@ HRESULT WINAPI hkEnumA(void* s, DWORD t, PFN_EnumCb cb, void* r, DWORD f) { retu
 HRESULT WINAPI hkEnumW(void* s, DWORD t, PFN_EnumCb cb, void* r, DWORD f) { return EnumCommon(oEnumW, true, s, t, cb, r, f); }
 HRESULT WINAPI hkCreateA(void* s, REFGUID g, void** o, void* u) {
     HRESULT hr = oCreateA(s, g, o, u);
-    if (g_BotConfig.diagnostics) { LogGuid("CreateDevice", g); Log("dinput:   -> hr 0x%08lx", (unsigned long)hr); }
+    if (g_BotConfig.diagnostics) { LogGuid("CreateDevice", g); LogDiag("dinput:   -> hr 0x%08lx", (unsigned long)hr); }
     return hr;
 }
 HRESULT WINAPI hkCreateW(void* s, REFGUID g, void** o, void* u) {
     HRESULT hr = oCreateW(s, g, o, u);
-    if (g_BotConfig.diagnostics) { LogGuid("CreateDevice", g); Log("dinput:   -> hr 0x%08lx", (unsigned long)hr); }
+    if (g_BotConfig.diagnostics) { LogGuid("CreateDevice", g); LogDiag("dinput:   -> hr 0x%08lx", (unsigned long)hr); }
     return hr;
 }
 

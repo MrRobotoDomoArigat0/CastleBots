@@ -6,7 +6,8 @@ namespace castlebots {
 static int g_owner = -1;
 int GameUiPauseOwnerPad() { return g_owner; }
 const char* RttiClassOf(const void*) { return ".?AVPlatformInputPadDriverXInput@@"; }
-int VPadSlotForIndex(int i) { return i == 1 ? 2 : -1; }   // pad 3's driver is the P4 bot (xinput #1)
+bool InputBlockActive() { return false; }
+int VPadSlotForIndex(int i) { return i == 3 ? 2 : -1; }   // pad 3's driver is the P4 bot (xinput #3, v0.7.2d)
 void InputBlockInstallGameHooks() {}
 void GameStateInstall() {}
 bool RttiInit() { return false; }

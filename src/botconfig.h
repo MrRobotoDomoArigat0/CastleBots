@@ -79,7 +79,7 @@ struct BotConfig {
     bool      menuOpen    = false;
     int       testMode    = kTestOff;
     unsigned  testRunId   = 0;     // bumped each time the user runs the selected test
-    bool      diagnostics = false; // verbose input diagnostics in castlebots.log
+    bool      diagnostics = false; // verbose log (movement, AI, snapshots); off by default, not saved
 };
 
 // Single global instance (C++17 inline variable: one definition across the DLL).
