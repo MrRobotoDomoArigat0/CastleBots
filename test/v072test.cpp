@@ -708,6 +708,61 @@ int main() {
         Check(strstr(buf, "arena quickdraw (specialmode 1") != nullptr, "arena mode + target log line");
         free(buf);
     }
+    printf("v0.7.3: map arena (levels 24, 46-49 entered from the world map) is a free-for-all\n");
+    {
+        GameSnapshot g; g.inLevel = true; g.arenaBattle = true; g.arenaMode = 0; g.level = 24;
+        for (int k = 0; k < 4; ++k) { g.players[k].present = g.players[k].alive = true; g.players[k].flag = 1; g.players[k].num = k + 1; }
+        Check(!ArenaSameTeam(g, 0, 1) && !ArenaSameTeam(g, 1, 2), "map arena: every player has team colour 1 -> nobody is an ally");
+        Check(VsRulesOn(g), "map arena level 24, specialmode 0, vs_fight not yet set: player-vs-player rules are on");
+        g.vsFight = true; Check(VsRulesOn(g), "  ... and with vs_fight set");
+        for (int lv = 46; lv <= 49; ++lv) { g.vsFight = false; g.level = lv; Check(VsRulesOn(g), "map arena level: pvp rules on"); }
+        g.level = 10; g.vsFight = false; Check(!VsRulesOn(g), "a stale arenabattle flag on an ordinary level doesn't turn the bots on each other");
+        g.level = 24; g.arenaMode = 1; Check(!VsRulesOn(g), "quickdraw has its own arena driver (not the melee brawl path)");
+        g.arenaMode = 0;
+        g.players[0].flag = 1; g.players[1].flag = 1; g.players[2].flag = 2; g.players[3].flag = 3;
+        Check(ArenaSameTeam(g, 0, 1) && !ArenaSameTeam(g, 0, 2) && !ArenaSameTeam(g, 2, 3), "main-menu arena with real teams (flags 1,1,2,3): same colour = ally");
+        g.players[0].flag = 1; g.players[1].flag = 2; g.players[2].flag = 3; g.players[3].flag = 4;
+        Check(!ArenaSameTeam(g, 0, 1) && !ArenaSameTeam(g, 2, 3), "main-menu arena default colours (1..4): everybody is an opponent");
+        g.arenaBattle = false; g.players[0].flag = g.players[1].flag = 1; Check(!ArenaSameTeam(g, 0, 1), "outside an arena battle flags mean nothing");
+
+        // replay: P1 (human, standing still) and three bots, all flag 1, level 24, boss_fight on, vs_fight read or not read
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool vsRead = pass == 1;
+            float X[4] = { 200, 600, 600, 200 }, Y[4] = { 250, 250, 380, 380 };
+            WORD prev[3] = {}; int presses[3] = {}, idle[3] = {}, maxIdle[3] = {}; float minD[3] = { 1e9f, 1e9f, 1e9f };
+            ULONGLONG now = 7000000 + pass * 100000;
+            for (int k = 0; k < 3; ++k) BotAiReset(k);
+            for (int f = 0; f < 60 * 14; ++f, now += 16) {
+                GameSnapshot gs; gs.tick = (DWORD)now; gs.inLevel = true; gs.level = 24; gs.arenaBattle = true; gs.arenaMode = 0; gs.vsFight = vsRead; gs.bossFight = true;
+                gs.edgesKnown = true; gs.edgeL = 40; gs.edgeR = 808;
+                for (int k = 0; k < 4; ++k) { GsPlayer& p = gs.players[k]; p.present = p.alive = true; p.human = k == 0; p.num = k + 1; p.port = k + 1; p.x = X[k]; p.y = Y[k];
+                    p.health = p.healthMax = 100; p.facing = k == 0 || k == 3 ? 1 : -1; p.flag = 1; p.charId = k + 1; }
+                for (int k = 0; k < 3; ++k) {
+                    VPadState s = BotAiTick(k, k + 1, gs, now);
+                    X[k + 1] += s.lx / 32000.f * 3.5f; Y[k + 1] += -s.ly / 32000.f * 2.5f;
+                    if ((s.buttons & kFace) && !(prev[k] & kFace)) ++presses[k];
+                    prev[k] = s.buttons & kFace;
+                    float nd = 1e9f;
+                    for (int j = 0; j < 4; ++j) if (j != k + 1) { float d = fabsf(X[j] - X[k + 1]) + 2 * fabsf(Y[j] - Y[k + 1]); if (d < nd) nd = d; }
+                    if (nd < minD[k]) minD[k] = nd;
+                    if (nd > 120 && !(s.lx || s.ly)) { if (++idle[k] > maxIdle[k]) maxIdle[k] = idle[k]; } else idle[k] = 0;
+                }
+            }
+            char w[160];
+            for (int k = 0; k < 3; ++k) {
+                snprintf(w, sizeof(w), "map arena (vs_fight %s): P%d closes in on another player (closest %.0f)", vsRead ? "read" : "not read", k + 2, minD[k]);
+                Check(minD[k] < 120, w);
+                snprintf(w, sizeof(w), "map arena (vs_fight %s): P%d attacks (%d presses) and never stands still while far from everyone (%d frames)", vsRead ? "read" : "not read", k + 2, presses[k], maxIdle[k]);
+                Check(presses[k] >= 5 && maxIdle[k] < 90, w);
+            }
+        }
+    }
+
+    {
+        FILE* f = fopen("v072test.log", "rb"); char* buf = (char*)calloc(1, 4 << 20); size_t n = f ? fread(buf, 1, (4 << 20) - 1, f) : 0; if (f) fclose(f); buf[n] = 0;
+        Check(strstr(buf, "fighting the other players - everyone has the same team colour, so it's every player for themselves") != nullptr, "map arena free-for-all log line");
+        free(buf);
+    }
     printf("V072 %s (%d ok, %d failed)\n", g_fail ? "FAIL" : "PASS", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }

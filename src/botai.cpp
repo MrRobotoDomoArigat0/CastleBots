@@ -337,7 +337,7 @@ static VPadState BotAiTickBody(int slot, int gamePad, const GameSnapshot& gs, UL
         const GsPlayer* lead = nullptr;
         for (int i = 0; i < 4; ++i) if (gs.players[i].present && gs.players[i].alive && !isBot[i]) { lead = &gs.players[i]; break; }
         g_leadKnown = lead != nullptr; if (lead) g_leadX = lead->x;
-        if (g_noEntryGrace) D.seq = gs.entrySeq, D.released = true;
+        if (g_noEntryGrace || gs.vsFight) D.seq = gs.entrySeq, D.released = true;   // v0.7.3: no hold in a player-vs-player fight (arena: fight from the start)
         // The bots aren't ticked while the game is paused (bots.cpp): don't let a pause eat the hold time.
         if (D.lastTick && now - D.lastTick > 250 && !D.released) {
             ULONGLONG gap = now - D.lastTick;
@@ -394,7 +394,7 @@ static VPadState BotAiTickBody(int slot, int gamePad, const GameSnapshot& gs, UL
 // |dx| < 40, |dy| < 10, on the ground).
 int g_vsTarget[kBotSlotCount] = { -1, -1, -1 };
 static GameSnapshot g_vsGs[kBotSlotCount];
-struct VsState { bool on = false; ULONGLONG pickAt = 0, logAt = 0; int target = -1; bool kissLogged = false, deadLogged = false; };
+struct VsState { bool ffaLogged = false; ULONGLONG noOppAt = 0; bool on = false; ULONGLONG pickAt = 0, logAt = 0; int target = -1; bool kissLogged = false, deadLogged = false; };
 static VsState g_vs[kBotSlotCount];
 
 static VPadState BotAiTickLayer(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now);
@@ -416,6 +416,26 @@ int ArenaModeOf(const GameSnapshot& gs) {
     for (int i = 0; i < 4; ++i) { const GsPlayer& p = gs.players[i]; if (!p.present) continue;
         if (p.weapon == 99) return 1; if (p.weapon == 100) return 2; if (p.weapon == 101) return 3; }
     return 0;
+}
+// v0.7.3: team rules. The game only uses team colours in the main-menu Arena (GetGameMode() == 3: f_SetDefaultPlayerInfo gives player_num+1,
+// AMENU Y changes it). In a map arena (levels 24/46..49 entered from the world map) every player gets flag 1, f_TeamCheck is true and every
+// hit lands: it is a free-for-all. So "same flag" only means "ally" when the flags of the players differ.
+static bool ArenaLevel(int lv) { return lv == 24 || (lv >= 46 && lv <= 49); }
+static bool ArenaFreeForAll(const GameSnapshot& gs) {
+    int n = 0, f = 0;
+    for (int i = 0; i < 4; ++i) { const GsPlayer& p = gs.players[i]; if (!p.present) continue;
+        if (!n) f = p.flag; else if (p.flag != f) return false; ++n; }
+    return n >= 2;
+}
+bool ArenaSameTeam(const GameSnapshot& gs, int a, int b) {
+    if (!gs.arenaBattle || a < 0 || b < 0 || a > 3 || b > 3) return false;
+    const GsPlayer& x = gs.players[a]; const GsPlayer& y = gs.players[b];
+    return x.flag && x.flag == y.flag && !ArenaFreeForAll(gs);
+}
+// player-vs-player rules on: the princess brawl (vs_fight), or a melee arena battle (specialmode 0) even if vs_fight isn't read yet
+bool VsRulesOn(const GameSnapshot& gs) {
+    if (gs.vsFight) return true;
+    return gs.inLevel && gs.arenaBattle && ArenaLevel(gs.level) && ArenaModeOf(gs) == 0;
 }
 static const char* ArenaModeName(int m) { return m == 0 ? "melee" : m == 1 ? "quickdraw" : m == 2 ? "treasure" : m == 3 ? "beefy" : "unknown"; }
 static bool ArenaSpecial(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now, VPadState& out) {
@@ -441,13 +461,13 @@ static bool ArenaSpecial(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
     const GsPlayer* opp = nullptr; float od = 1e9f; int oppIdx = -1;
     {
         bool keep = o.target >= 0 && o.target < 4 && o.target != mi && gs.players[o.target].present && gs.players[o.target].alive
-                    && gs.players[o.target].health > 0 && !(me.flag && gs.players[o.target].flag == me.flag) && now - o.pickAt < 2500;
+                    && gs.players[o.target].health > 0 && !ArenaSameTeam(gs, mi, o.target) && now - o.pickAt < 2500;
         if (!keep) {
             float bd = 1e9f; int best = -1;
             for (int i = 0; i < 4; ++i) {
                 const GsPlayer& p = gs.players[i];
                 if (i == mi || !p.present || !p.alive || p.health <= 0) continue;
-                if (me.flag && p.flag == me.flag) continue;
+                if (ArenaSameTeam(gs, mi, i)) continue;
                 int taken = 0;
                 for (int k = 0; k < kBotSlotCount; ++k) if (k != slot && g_arena[k].target == i && now - g_activeAt[k] < 1500) ++taken;
                 float d = fabsf(p.x - me.x) + 2 * fabsf(p.y - me.y) + 150.f * taken;
@@ -691,11 +711,17 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
             return BotAiTickLayer(slot, gamePad, T, now);
         }
     }
-    if (!gs.vsFight) {
+    const bool vsOn = VsRulesOn(gs);
+    if (!vsOn) {
         if (V.on) { V = VsState(); g_vsTarget[slot] = -1; g_ai[slot].qn = 0; LogDiag("ai: P%d princess brawl over; back to teammate rules", pn); }
         return BotAiTickLayer(slot, gamePad, gs, now);
     }
     if (!V.on) { V.on = true; g_ai[slot].qn = 0; LogDiag("ai: P%d princess brawl: fighting the other players", pn); }
+    if (!V.ffaLogged && gs.arenaBattle) {
+        V.ffaLogged = true;
+        Log("bots: P%d arena %s (level %d, vs_fight %d): fighting the other players%s", pn, ArenaModeName(ArenaModeOf(gs)), gs.level, gs.vsFight ? 1 : 0,
+            ArenaFreeForAll(gs) ? " - everyone has the same team colour, so it's every player for themselves" : " (team colours decide who is an ally)");
+    }
     bool isBot[4] = {}; bool fb;
     int mi = MapPlayers(gs, slot, gamePad, isBot, fb);
     g_nowMs = now; g_activeAt[slot] = now; g_myIdx[slot] = mi;
@@ -728,7 +754,7 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
         for (int i = 0; i < 4; ++i) {
             const GsPlayer& p = gs.players[i];
             if (i == mi || !p.present || !p.alive || p.health <= 0) continue;
-            if (gs.arenaBattle && me.flag && p.flag == me.flag) continue;   // v0.7.0 arena: same team colour (f_TeamCheck)
+            if (ArenaSameTeam(gs, mi, i)) continue;   // v0.7.0 arena: same team colour (f_TeamCheck) - not in a map arena (v0.7.3)
             int taken = 0;
             for (int k = 0; k < kBotSlotCount; ++k) if (k != slot && g_vsTarget[k] == i && now - g_activeAt[k] < 1500) ++taken;
             float d = fabsf(p.x - me.x) + 2 * fabsf(p.y - me.y) + 200.f * taken;
@@ -736,11 +762,12 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
             if (d < bd) { bd = d; best = i; }
         }
         if (best != V.target && best >= 0) { if (gs.arenaBattle) Log("bots: P%d arena %s (specialmode %d): target P%d (%s)", pn, ArenaModeName(ArenaModeOf(gs)), gs.arenaMode, gs.players[best].num, isBot[best] ? "bot" : "human"); else LogDiag("ai: P%d brawl target: P%d (%s)", pn, gs.players[best].num, isBot[best] ? "bot" : "human"); }
+        if (best < 0 && alive > 1 && now - V.noOppAt > 5000) { V.noOppAt = now; Log("bots: P%d arena: %d players alive but none is an opponent (team colours: me %d)", pn, alive, me.flag); }
         V.target = best; V.pickAt = now;
     }
     g_vsTarget[slot] = V.target;
     GameSnapshot& G = g_vsGs[slot];
-    G = gs;
+    G = gs; G.vsFight = true;   // (a melee arena battle runs the brawl rules even before _root.vs_fight is set)
     G.enemyCount = 0; G.enemiesOnScreen = 0; G.breakableCount = 0; G.breakablesOnScreen = 0; G.pickupCount = 0; G.storeCount = 0;
     G.rack.present = false; G.rack.n = 0;
     for (int i = 0; i < 4; ++i) if (!G.players[i].alive) G.players[i].hudActive = false;   // no revives in the brawl

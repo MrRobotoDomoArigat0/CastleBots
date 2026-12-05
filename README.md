@@ -28,8 +28,8 @@ The player zip also includes a default `castlebots.ini`. If you do not already h
 
 Some antivirus tools flag proxy `dinput8.dll` files like this one. That can be a false positive. The v0.7.2 build is:
 
-- **sha256:** `664d56c81418ff1a7ee8062564d28485157ff4b00ceb3dcd75e54e5d9d2382a7`
-- **Size:** 1,629,184 bytes
+- **sha256:** `92b2a6cda7f0e830d972dfc14e4cacb1c18dc3409c9751f19bab409790960f66`
+- **Size:** 1,631,232 bytes
 
 If a scanner complains, compare the file's hash before you add an exception.
 
@@ -74,6 +74,7 @@ Since 0.7.1:
 
 - **Back Off Barbarian:** the bots keep moving around the board instead of sitting in the corners. They hop clear of barbarians and lava, and grab the extra-life potion when it's safe.
 - **Arena:** Quickdraw bots close to arrow range, line up on the target's row, avoid pillars, and dodge arrows. In Beefy they mash X when grappling. In Treasure Hunt, when a dig drops a pile of loot the bots chase it (nearest first, higher value first at similar distance, one bot per item) and go back to digging when the screen is clear, or after 20 seconds.
+- In the arenas on the world map, the bots fight each other (and you).
 - **Item use:** the bow is their main item. The boomerang is rare, and is never used against flying enemies or enemies higher than them. The horn is used only at the Hawkster mud and the Flooded Temple door. After any other item they switch back to the bow. A new setting, `item_wait_seconds` (default 3), is how long a bot waits after an optional combat item (boomerang, bomb) before it may use another one. Needed uses (the shovel at dig spots, the horn at those two doors, and potions) never wait.
 - On the world map, bots press A on the Insane node when they are on it.
 - Quitting to the CASTLE CRASHERS title screen turns every bot off. Their character choices are kept.
