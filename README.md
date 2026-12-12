@@ -77,7 +77,7 @@ A short list of what is in v0.7.9:
 - Bots now break the purple crystals (levels 53, 55 and 56).
 - Sandwich purchase fix: bots buy sandwiches at shops the same way they buy bombs.
 - Sandwiches are only eaten when a bot's health is low (below 33%). The bot then fights aggressively while it is beefy. The volcano boss still uses sandwiches, and the sandwich door is unchanged.
-- Beefy arena fix: bots go after the chickens instead of fighting each other.
+-  Beefy arena fix: bots go after the chickens more instead of just fighting each other.
 - Menu fix: the F7 menu has a Close menu item, and bots turn on in order (P2, then P3, then P4) and stay locked on until you return to the main menu. This also fixes the character select mix-ups when bots were switched on and off.
 - Bots no longer drink potions on their own. The game uses a potion automatically when a player holding one is knocked down.
 - Back Off Barbarian: the bots keep hopping every round.
