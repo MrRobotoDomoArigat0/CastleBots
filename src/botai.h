@@ -25,15 +25,32 @@ enum { kWtNone = 0, kWtLight, kWtMedium, kWtHeavy, kWtBeefy, kWtUnjuggleable };
 int  EnemyWeightClass(const GsThing& e);
 const char* WeightClassName(int cls);
 struct AirCombo {
-    bool on = false; int cls = 0, dir = 1, stage = 0;   // stage 0 ground string, 1 jump, 2 air string
+    bool on = false; int cls = 0, dir = 1, stage = 0;   // stage 0 ground string, 1 jump, 2 air string, 3 heavy spin (2nd A), 4 heavy: wait until low
     const char* ground = ""; int gIdx = 0, gCycles = 0, gCyclesMax = 1; bool thenAir = false;
     int aIdx = 0, rejumps = 0, rejumpMax = 0, presses = 0;
     bool pressed = false, wasAir = false; unsigned short btn = 0;
     unsigned long long start = 0, pressAt = 0, jumpAt = 0;
+    // v0.8.0-test1: per-class air strings, pacing and target tracking
+    const char* air = "XXYY";              // the repeated air string (light/beefy XXYY, medium XYY, heavy YYXX)
+    int strings = 0, stringsMax = 0;       // completed air strings (0 = no limit: the re-jump limit and the 4 s cap end it)
+    unsigned minGapX = 170, minGapY = 280; bool waitPunch = true;
+    bool spin = false, spun = false;       // heavy: A A spin start
+    bool salvage = false; int salvIdx = 0; // medium: X Y X A once when the enemy is dropping low
+    bool foeAirSeen = false, prevFoeAir = false;
+    float foePrevBody = 0, myPrevBody = 0;
+    unsigned long long foeGroundSince = 0, lastTick = 0, airMs = 0;
+    const char* endReason = "";            // landed / lost / timeout / done
+    bool low = false;                      // arena mobs (weight 1-3): light juggle kept lower (half push, 2 re-jumps)
+    // v0.8.0-test3 (from play-tested human juggles): fast air strings with per-transition gaps, first hit at the jump's top
+    bool fast = false, pvp = false, jumpA = false, apexPending = false;
+    unsigned apexMs = 0, capMs = 4000; float apexBody = 0; char lastCh = 0;
 };
-void AirComboStart(AirCombo& c, int cls, int dir, unsigned long long now);
-// One tick: fills out while running, returns false (c.on = false) when the string is over. Pure (tests).
-bool AirComboStep(AirCombo& c, bool airborne, bool punching, float foeDx, float foeDy, bool foeOk, unsigned long long now, VPadState& out);
+void AirComboStart(AirCombo& c, int cls, int dir, unsigned long long now, bool spinOk = false, bool low = false, bool pvp = false);
+unsigned AirFastGapMs(char prev, char next, bool pvp);   // v0.8.0-test3: ms between two presses of a fast air string
+// One tick: fills out while running, returns false (c.on = false, c.endReason set) when the juggle is over. Pure (tests).
+// foeBodyY / myBodyY: height above ground (< 0 = in the air) of the target and of the bot (v0.8.0-test1).
+bool AirComboStep(AirCombo& c, bool airborne, bool punching, float foeDx, float foeDy, bool foeOk, unsigned long long now, VPadState& out,
+                  float foeBodyY = 0, float myBodyY = 0);
 int  BotSandwichWanted(const GameSnapshot& gs, int mi, const GsPlayer* lead, bool* reserveOut);   // v0.7.3-test3
 // v0.7.3-test3 training room archery: target index (0 top..2 bottom) for the bot in player slot mi, or -1.
 int  ArcheryTargetFor(const GameSnapshot& gs, int mi, const bool* isBot);

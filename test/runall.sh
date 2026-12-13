@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 SRC=src; TP=src/third_party; OBJ=build
 ALL="$OBJ/botai.o $OBJ/bots.o $OBJ/gamediag.o $OBJ/gamestate.o $OBJ/hooks.o $OBJ/inputblock.o $OBJ/log.o $OBJ/menu.o $OBJ/mhutil.o $OBJ/rtti.o $OBJ/track.o $OBJ/xinput_virtual.o $OBJ/botini.o $OBJ/botmenu.o $OBJ/mh_buffer.o $OBJ/mh_hook.o $OBJ/mh_trampoline.o $OBJ/mh_hde32.o $OBJ/ig_imgui.o $OBJ/ig_imgui_draw.o $OBJ/ig_imgui_tables.o $OBJ/ig_imgui_widgets.o $OBJ/ig_imgui_impl_dx9.o $OBJ/ig_imgui_impl_win32.o"
 EX=$(echo $ALL | sed "s#$OBJ/gamediag.o##; s#$OBJ/xinput_virtual.o##; s#$OBJ/hooks.o##")
-export WINEPREFIX="${WINEPREFIX:-$HOME/.wine32}"
+# Uses WINEPREFIX if it is set; otherwise Wine's default prefix.
 rc=0
 for T in ${@:-v073test v072test v071test v070test v064test v063test v062test v061test v060test statetest doortest grasstest racktest aitest logtest}; do
   case $T in v061test|v062test|statetest|v071test|v072test|v073test) O=$EX;; logtest) O=$OBJ/log.o;; *) O=$ALL;; esac

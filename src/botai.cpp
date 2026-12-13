@@ -74,6 +74,7 @@ struct Ai {
     bool magicFavLogged = false;   // v0.6.2
     ULONGLONG potReserveLogAt = 0; // v0.7.0
     AirCombo combo; ULONGLONG comboNext = 0, airComboLogAt = 0; float comboFoeX = 0, comboFoeY = 0;   // v0.7.3-test3
+    bool comboPlayer = false; DWORD comboFoeId = 0, juggleIds[16] = {}; int juggleIdN = 0; ULONGLONG juggleLogAt = 0, juggleEndLogAt = 0; bool juggleLogged = false;   // v0.8.0-test1
     ULONGLONG beefyLogAt = 0; ULONGLONG crystalGoalAt = 0;   // v0.7.3-test3: last tick this bot was going for a purple crystal
 };
 Ai g_ai[kBotSlotCount];
@@ -987,6 +988,7 @@ VPadState BotAiTick(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now
         GsThing& e = G.enemies[G.enemyCount++];
         e.x = p.x; e.y = p.y; e.bodyY = p.bodyY; e.health = p.health; e.healthMax = p.healthMax; e.facing = p.facing;
         e.onScreen = true; e.grab = true; e.punching = p.punching; e.hitX = p.x; e.hitW = 0;
+        e.player = true; e.weight = 0; e.weightPlus = 1; e.tossable = 1; e.id = 0x100u + (DWORD)V.target;   // v0.8.0-test1: juggle them (medium)
         ++G.enemiesOnScreen;
     }
     return BotAiTickBody(slot, gamePad, G, now);
@@ -1203,18 +1205,28 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
         const GsThing* cf = nullptr; float cd = 1e9f;
         for (int i = 0; i < gs.enemyCount; ++i) { const GsThing& e = gs.enemies[i];
             if (e.health <= 0 || !e.onScreen) continue;
+            if (a.comboFoeId && e.id == a.comboFoeId) { cf = &e; break; }   // v0.8.0-test1: same clip
             float d = fabsf(e.x - a.comboFoeX) + 2 * fabsf(e.y - a.comboFoeY);
             if (d < 90 && d < cd) { cd = d; cf = &e; } }
         if (cf) { a.comboFoeX = cf->x; a.comboFoeY = cf->y; }
         const bool ok = cf && !down && !me->beefy && !me->buried && !me->blobbed && !me->antlion && !me->horsePtr && !me->frozen
-            && !gs.vsFight && !gs.arenaBattle && !gs.paradeBeam && g_Ini.airCombos;
+            && !gs.paradeBeam && g_Ini.airCombos;   // v0.8.0-test1: arena / player fights allowed
         const bool air = me->jumping || me->bodyY < -6;
-        if (AirComboStep(a.combo, air, me->punching, cf ? cf->x - me->x : 999.f, cf ? cf->y - me->y : 999.f, ok, now, out)) {
+        if (AirComboStep(a.combo, air, me->punching, cf ? cf->x - me->x : 999.f, cf ? cf->y - me->y : 999.f, ok, now, out,
+                         cf ? cf->bodyY : 0.f, me->bodyY)) {
             a.progAt = now; a.progX = me->x; a.progY = me->y;
             return out;
         }
-        a.comboNext = now + 1500 + Rand(a) % 1000;
+        a.comboNext = now + (a.comboPlayer ? 500 : 800) + Rand(a) % 700;   // v0.8.0-test2: was 1500 + rand 1000
         out = VPadState();
+        // v0.8.0-test1: juggle end line, paired with a logged start line (else at most every 3 s)
+        if (a.juggleLogged || now - a.juggleEndLogAt > 3000) {
+            a.juggleEndLogAt = now;
+            Log("bots: juggle end P%d: reason=%s hits/strings=%d/%d airtime_ms=%llu (%s, %d re-jumps)", pn,
+                !cf && a.combo.endReason && !strcmp(a.combo.endReason, "lost") ? "gone" : a.combo.endReason && *a.combo.endReason ? a.combo.endReason : "lost", a.combo.presses, a.combo.strings,
+                (unsigned long long)a.combo.airMs, WeightClassName(a.combo.cls), a.combo.rejumps);
+        }
+        a.juggleLogged = false; a.comboFoeId = 0;
         if (now - a.airComboLogAt > 6000) { a.airComboLogAt = now; LogDiag("ai: P%d %s combo done (%d presses, %d re-jumps)", pn, WeightClassName(a.combo.cls), a.combo.presses, a.combo.rejumps); }
     }
     // ---- better weapon (v0.7.0: map weapons must have lain there map_weapon_wait_seconds (default 2) so the
@@ -1787,18 +1799,39 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                              { kPadX, 0, 0, 0, 0, 70 }, { 0, 0, 0, 0, 0, 120 } };
                 return tap(s, 6);
             }
-            // v0.7.3-test3 air juggle combos (ini air_combos = 1): by the enemy's weight class; not vs players or bosses
-            if (g_Ini.airCombos && now >= a.comboNext && !gs.vsFight && !VsRulesOn(gs) && !gs.arenaBattle && !foe->boss
-                && me->bodyY > -3 && !me->jumping && facingOk && fabsf(foe->y - me->y) < 20 && fabsf(ex) < m.hw + 45) {
-                const int cls = EnemyWeightClass(*foe);
-                if (cls != kWtUnjuggleable && Chance(a, 55)) {
-                    AirComboStart(a.combo, cls, want, now);
+            // v0.7.3-test3 air juggle combos (ini air_combos = 1): by the enemy's weight class; not vs bosses
+            // v0.8.0-test1: also in the arena and against players (the user); bosses and Stove Face stay excluded
+            // v0.8.0-test3: the human starts light / arena juggles from further out (jumps in from ~90 px, depth up to ~30 px, steering
+            // in the air), so those may start a little wider; the other classes keep the close start
+            const int clsPre = (g_Ini.airCombos && !foe->boss) ? EnemyWeightClass(*foe) : kWtUnjuggleable;
+            const bool wideStart = clsPre == kWtLight || foe->player;
+            if (g_Ini.airCombos && now >= a.comboNext && !foe->boss
+                && me->bodyY > -3 && !me->jumping && facingOk && fabsf(foe->y - me->y) < (wideStart ? 30.f : 20.f) && fabsf(ex) < m.hw + (wideStart ? 70.f : 45.f)) {
+                int cls = clsPre;
+                // v0.8.0-test1: arena mobs (weight 1-3 by arena level) are light-medium: the light juggle, kept lower
+                const bool arenaLow = gs.arenaBattle && !foe->player && cls == kWtMedium && foe->weight >= 1 && foe->weight <= 3 && foe->weightPlus < 1;
+                if (arenaLow) cls = kWtLight;
+                if (cls != kWtUnjuggleable && Chance(a, foe->player ? 85 : 72)) {   // v0.8.0-test2: was 55 (the 0.8.0-test1 log showed ~4 juggles a minute)
+                    // v0.8.0-test1: heavy opens with the A A top spin once it's unlocked (or from level 2)
+                    AirComboStart(a.combo, cls, want, now, me->airSpin == 1 || me->level >= 2, arenaLow, foe->player);
                     if (a.combo.on) {
-                        a.qn = 0; a.comboFoeX = foe->x; a.comboFoeY = foe->y;
+                        a.qn = 0; a.comboFoeX = foe->x; a.comboFoeY = foe->y; a.comboFoeId = foe->id; a.comboPlayer = foe->player;
+                        // v0.8.0-test1 weight log: once per enemy instance (and at most every 1.5 s per bot)
+                        a.juggleLogged = false;
+                        bool seen = false;
+                        for (int k = 0; k < 16; ++k) if (foe->id && a.juggleIds[k] == foe->id) seen = true;
+                        if (foe->player) seen = now - a.juggleLogAt < 8000;   // a player has one id: log it every 8 s instead
+                        if (!seen && now - a.juggleLogAt > 1500) {
+                            a.juggleLogAt = now; a.juggleLogged = true;
+                            a.juggleIds[a.juggleIdN++ & 15] = foe->id;
+                            Log("bots: juggle P%d eType=%d weight=%g weightplus=%g beefy=%d class=%s%s level=%d char=%d%s", pn, foe->eType,
+                                (double)foe->weight, (double)foe->weightPlus, foe->beefy ? 1 : 0, WeightClassName(cls), arenaLow ? "(arena-low)" : "",
+                                (int)me->level, me->charId, foe->player ? " target=player" : "");
+                        }
                         if (now - a.comboLogAt > 4000) { a.comboLogAt = now; LogDiag("ai: P%d %s air combo on enemy type %d (weight %d)", pn, WeightClassName(cls), foe->eType, (int)foe->weight); }
-                        if (AirComboStep(a.combo, false, me->punching, foe->x - me->x, foe->y - me->y, true, now, out)) return out;
+                        if (AirComboStep(a.combo, false, me->punching, foe->x - me->x, foe->y - me->y, true, now, out, foe->bodyY, me->bodyY)) return out;
                     }
-                } else a.comboNext = now + 600;
+                } else a.comboNext = now + 400;
             }
             // magic: more often, cluster-aware, per-bot cooldown, staggered across bots
             if (magicReady && now >= a.magicRollAt) {
@@ -2706,6 +2739,7 @@ int BotSandwichWanted(const GameSnapshot& gs, int mi, const GsPlayer* lead, bool
 // big troll / barbarian boss weight 15 and tossable = false. Bosses, fliers and object-checked giants are left alone.
 int EnemyWeightClass(const GsThing& e) {
     if (e.boss || e.flying || e.objCheck || e.tossable == 0 || e.eType == 18 || e.weight >= 10) return kWtUnjuggleable;
+    if (e.player) return kWtMedium;                                       // v0.8.0-test1: players toss with weightplus 1
     if (e.beefy || e.eType == 14 || e.weight == 4) return kWtBeefy;
     if (e.weight >= 5 || e.eType == 21) return kWtHeavy;
     if (e.weight < 0) return kWtMedium;                                   // not readable: conservative default
@@ -2717,66 +2751,165 @@ const char* WeightClassName(int cls) {
     static const char* n[] = { "none", "light", "medium", "heavy", "beefy", "unjuggleable" };
     return cls >= 0 && cls <= 5 ? n[cls] : "?";
 }
-void AirComboStart(AirCombo& c, int cls, int dir, unsigned long long now) {
+// v0.8.0-test3: the user's play-tested juggles (barbarians + arena): presses held ~63 ms; X>X 132 ms, X>Y 172, Y>Y 140, Y>X 203
+// (medians over ~140 air presses); arena vs a player: X>X 125, X>A 164, X>Y 156, Y>Y 172.
+unsigned AirFastGapMs(char prev, char next, bool pvp) {
+    if (prev == 'X' && next == 'X') return pvp ? 125 : 130;
+    if (prev == 'X' && next == 'Y') return pvp ? 156 : 170;
+    if (prev == 'Y' && next == 'Y') return pvp ? 172 : 140;
+    if (prev == 'Y' && next == 'X') return 200;
+    if (prev == 'X' && next == 'A') return 160;
+    if (prev == 'A' && next == 'X') return 150;
+    return 150;
+}
+void AirComboStart(AirCombo& c, int cls, int dir, unsigned long long now, bool spinOk, bool low, bool pvp) {
     c = AirCombo();
-    c.on = true; c.cls = cls; c.dir = dir >= 0 ? 1 : -1; c.start = now; c.pressAt = 0;
+    c.on = true; c.cls = cls; c.dir = dir >= 0 ? 1 : -1; c.start = now; c.pressAt = 0; c.lastTick = now;
     switch (cls) {
-        case kWtLight:  c.stage = 1; c.rejumpMax = 3; break;                               // jump in, X X Y Y until landing, re-jump
-        case kWtMedium: c.ground = "XYY"; c.gCyclesMax = 2; break;                         // X Y Y, twice
-        case kWtHeavy:  c.ground = "YYXX"; c.gCyclesMax = 1; break;                        // low Y Y X X
-        case kWtBeefy:  c.ground = "XXXY"; c.gCyclesMax = 1; c.thenAir = true; c.rejumpMax = 1; break;   // launcher, then air
+        // v0.8.0-test3 light, as play-tested: jump toward it, first X at the top of the jump (~400 ms, ~100 px up), then X X X Y Y
+        // fast and repeated - the air hits keep the attacker up for seconds; toward on X, stick free on Y; turn with the target
+        case kWtLight:  c.stage = 1; c.air = "XXXYY"; c.rejumpMax = low ? 2 : 4; c.low = low;
+                        c.fast = true; c.waitPunch = false; c.apexMs = 380; c.apexBody = -95.f; c.capMs = 6000; break;
+        // medium: jump in, X Y Y in the air at ~3 presses/s (faster backflips / slams the enemy), a few rounds;
+        // X Y X A once if the enemy is dropping low.
+        // A player (arena): the arena string from play-testing instead - fast X X X X, then A X A X (air spins) once the spin is unlocked
+        case kWtMedium:
+            if (pvp) { c.stage = 1; c.pvp = true; c.fast = true; c.waitPunch = false; c.air = spinOk ? "XXXXAXAXY" : "XXXXYY";
+                       c.rejumpMax = 2; c.apexMs = 230; c.apexBody = -90.f; c.capMs = 5000; break; }
+            c.stage = 1; c.air = "XYY"; c.stringsMax = 4; c.minGapX = c.minGapY = 330; c.rejumpMax = 2; break;   // (no medium enemy in the play-tests: timing kept)
+        // v0.8.0-test1 heavy: A A spin (or a plain jump before the spin is unlocked), stay low, Y Y X X fast just before landing
+        case kWtHeavy:  c.stage = 1; c.air = "YYXX"; c.stringsMax = 2; c.minGapX = c.minGapY = 170; c.waitPunch = false; c.spin = spinOk; break;
+        case kWtBeefy:  c.ground = "XXXY"; c.gCyclesMax = 1; c.thenAir = true; c.rejumpMax = 1; c.air = "XXYY"; break;   // launcher, then air
         default: c.on = false; break;
     }
 }
 // Pacing (player clip, 30 fps): ground/air X punches clear `punching` after 6-7 frames (~200 ms), Y uppercut /
-// slam after ~9 frames (~300 ms). Each press is held 70 ms; the next waits for the minimum interval and for
-// `punching` to clear (400 ms fallback, in case the flag sticks).
-bool AirComboStep(AirCombo& c, bool airborne, bool punching, float foeDx, float foeDy, bool foeOk, unsigned long long now, VPadState& out) {
+// slam after ~9 frames (~300 ms). Each press is held 70 ms; the next waits for the class's minimum interval and (light,
+// medium, beefy) for `punching` to clear (400 ms fallback, in case the flag sticks). Heavy presses go on time.
+bool AirComboStep(AirCombo& c, bool airborne, bool punching, float foeDx, float foeDy, bool foeOk, unsigned long long now, VPadState& out,
+                  float foeBodyY, float myBodyY) {
     if (!c.on) return false;
-    auto end = [&]() { c.on = false; return false; };
-    if (now - c.start > 4000 || !foeOk) return end();
-    if (c.pressed && now - c.pressAt >= 70) c.pressed = false;
+    auto end = [&](const char* why) { c.on = false; c.endReason = why; return false; };
+    // ---- target in the air (v0.8.0-test1): airborne time, landing, dropping
+    // v0.8.0-test3: not stepped for a while (level change, pause, menu): it's over (the test2 log had one run 15 s into the next level)
+    if (c.lastTick && now > c.lastTick + 600) { c.lastTick = now; return end("stale"); }
+    const bool foeAir = foeOk && foeBodyY < -8.f;
+    if (c.prevFoeAir && c.lastTick && now > c.lastTick) c.airMs += now - c.lastTick;
+    c.lastTick = now; c.prevFoeAir = foeAir;
+    if (foeAir) { c.foeAirSeen = true; c.foeGroundSince = 0; }
+    else if (c.foeAirSeen && !c.foeGroundSince) c.foeGroundSince = now;
+    const bool foeLanded = c.foeAirSeen && c.foeGroundSince && now - c.foeGroundSince >= 120;
+    const bool foeDropping = foeAir && foeBodyY > c.foePrevBody + 0.5f;
+    c.foePrevBody = foeBodyY;
+    const bool myFalling = airborne && myBodyY > c.myPrevBody + 0.5f;
+    c.myPrevBody = myBodyY;
+    if (!foeOk) return end("lost");
+    if (now - c.start > c.capMs) return end("timeout");
+    if (c.pressed && now - c.pressAt >= (c.fast ? 63u : 70u)) c.pressed = false;
     auto ready = [&]() {
         if (c.pressed) return false;
         if (!c.pressAt) return true;
-        unsigned long long el = now - c.pressAt, minI = c.btn == kPadY ? 280 : 170;
-        return el >= minI && (!punching || el >= 400);
+        unsigned long long el = now - c.pressAt, minI = c.btn == kPadY ? c.minGapY : c.minGapX;
+        return el >= minI && (!c.waitPunch || !punching || el >= 400);
     };
-    auto press = [&](unsigned short b) { c.btn = b; c.pressed = true; c.pressAt = now; ++c.presses; };
+    auto press = [&](unsigned short b) { c.btn = b; c.pressed = true; c.pressAt = now; ++c.presses; c.lastCh = b == kPadY ? 'Y' : b == kPadA ? 'A' : 'X'; };
+    // v0.8.0-test3: turn with the target (it crosses over under a juggle) and follow its depth in the air
+    const bool steer = c.fast;   // light + arena-player juggles; medium / heavy keep the 0.8.0-test2 stick
+    if (steer && fabsf(foeDx) > 10.f && c.stage != 0) c.dir = foeDx > 0 ? 1 : -1;
+    const SHORT toward = (SHORT)(c.dir * (c.low ? 16000 : 32000));
+    const SHORT depth = (steer && fabsf(foeDy) > 8.f) ? (SHORT)(foeDy > 0 ? -32000 : 32000) : (SHORT)0;   // stick up = smaller y
     out = VPadState();
     if (c.stage == 0) {
-        if (fabsf(foeDx) > 110 || fabsf(foeDy) > 30) return end();
+        if (fabsf(foeDx) > 110 || fabsf(foeDy) > 30) return end("lost");
         if (c.gIdx >= (int)strlen(c.ground)) {
             if (c.pressed) { out.buttons = c.btn; return true; }
             if (++c.gCycles < c.gCyclesMax) c.gIdx = 0;
             else if (c.thenAir) { c.stage = 1; c.pressAt = now; }
-            else return end();
+            else return end("done");
         }
         if (c.stage == 0 && c.gIdx < (int)strlen(c.ground) && ready()) press(c.ground[c.gIdx++] == 'Y' ? kPadY : kPadX);
         if (c.pressed) out.buttons = c.btn;
         return true;
     }
-    if (c.stage == 1) {                                   // jump toward the enemy (A held 100 ms)
-        out.lx = (SHORT)(c.dir * 32000);
+    const bool heavy = c.cls == kWtHeavy;
+    if (c.stage == 1) {                                   // jump toward the enemy (A held 100 ms); heavy stays low (no push)
+        out.lx = heavy ? 0 : toward; out.ly = depth;
         if (c.pressed) { out.buttons = c.btn; return true; }
         if (c.btn == kPadA && c.jumpAt && now - c.jumpAt < 100) { out.buttons = kPadA; return true; }
         if (c.pressAt && now - c.pressAt < 60) return true;  // short release before the jump
-        c.btn = kPadA; c.jumpAt = now; c.stage = 2; c.wasAir = false;   // aIdx carries on: X X Y Y repeats across re-jumps
+        c.btn = kPadA; c.jumpAt = now; c.wasAir = false;   // aIdx carries on: the string repeats across re-jumps
+        c.jumpA = true; c.apexPending = c.apexMs > 0;
+        c.stage = heavy ? (c.spin ? 3 : 4) : 2;
         out.buttons = kPadA;
         return true;
     }
-    // stage 2: in the air, X X Y Y while holding toward the enemy
-    out.lx = (SHORT)(c.dir * 32000);
-    if (now - c.jumpAt < 100) { out.buttons = kPadA; return true; }
-    if (airborne) c.wasAir = true;
-    const bool landed = !airborne && (c.wasAir || now - c.jumpAt > 900);
-    if (landed) {
-        if (c.pressed) { out.buttons = c.btn; return true; }
-        if (c.rejumps < c.rejumpMax && fabsf(foeDx) < 100 && fabsf(foeDy) < 30) { ++c.rejumps; c.stage = 1; c.pressAt = now; c.btn = 0; return true; }
-        return end();
+    if (c.stage == 3) {                                   // heavy: second A = the spin (A, ~250 ms, A)
+        if (now - c.jumpAt < 100) { out.buttons = kPadA; return true; }
+        if (!c.spun) { if (now - c.jumpAt < 250) return true; c.spun = true; c.pressAt = now; c.btn = kPadA; }
+        if (now - c.pressAt < 100) { out.buttons = kPadA; return true; }
+        c.stage = 4; c.btn = 0; c.pressAt = 0;
+        return true;
     }
-    if (c.btn == kPadA) { c.btn = 0; c.pressAt = 0; }
-    if (ready()) { static const char kAir[] = "XXYY"; press(kAir[c.aIdx++ % 4] == 'Y' ? kPadY : kPadX); }
+    if (c.stage == 4) {                                   // heavy: wait until we are low (falling, under ~35 px) or landed
+        if (now - c.jumpAt < 100) { out.buttons = kPadA; return true; }
+        if (airborne) c.wasAir = true;
+        const bool low = (airborne && myFalling && myBodyY > -35.f) || (!airborne && (c.wasAir || now - c.jumpAt > 900)) || now - c.jumpAt > 1100;
+        if (!low) return true;
+        c.stage = 2; c.btn = 0; c.pressAt = 0;
+    }
+    // stage 2: the air string
+    if (c.jumpA && now - c.jumpAt < 100) { out.lx = heavy ? 0 : toward; out.ly = depth; out.buttons = kPadA; return true; }
+    if (airborne) c.wasAir = true;
+    const bool lightish = c.cls == kWtLight || c.cls == kWtBeefy || c.pvp;
+    // the enemy came down: light re-launches (below), medium / heavy end
+    if (foeLanded && !lightish && !c.salvage) { if (c.pressed) { out.buttons = c.btn; return true; } return end("landed"); }
+    const bool landed = !heavy && !airborne && (c.wasAir || now - c.jumpAt > 900);
+    if (landed && !c.salvage) {
+        if (c.pressed) { out.buttons = c.btn; return true; }
+        const bool foeDown = c.foeAirSeen && !foeAir;
+        const bool mayRejump = lightish || (c.cls == kWtMedium && foeAir && !(c.stringsMax && c.strings >= c.stringsMax));
+        // v0.8.0-test2: while the target is still in the air, follow it a bit further (the X hits push it away) before giving up
+        const bool wide = foeAir && !c.low;
+        if (mayRejump && c.rejumps < c.rejumpMax && fabsf(foeDx) < (wide ? 150.f : 100.f) && fabsf(foeDy) < (wide ? 40.f : 30.f)) {
+            ++c.rejumps; c.stage = 1; c.pressAt = now; c.btn = 0;
+            c.foeAirSeen = false; c.foeGroundSince = 0;     // a fresh launch
+            return true;
+        }
+        return end(foeDown ? "landed" : "done");
+    }
+    if (c.jumpA) { c.jumpA = false; c.btn = 0; c.pressAt = 0; c.lastCh = 0; }
+    // v0.8.0-test3: the first hit waits for the top of the jump (the human: ~420 ms after A, ~100 px up)
+    if (c.apexPending && ((now - c.jumpAt >= c.apexMs) || (airborne && myBodyY <= c.apexBody) || (myFalling && now - c.jumpAt > 200))) c.apexPending = false;
+    // medium: the enemy is dropping low -> X Y X A once, then stop
+    if (c.cls == kWtMedium && !c.pvp && !c.salvage && c.presses >= 3 && foeDropping && foeBodyY > -30.f) { c.salvage = true; c.salvIdx = 0; }
+    // light: the enemy is down -> stop swinging until we land and re-jump; v0.8.0-test3 fast: keep hitting it from the air while it's
+    // right under us (the human re-lifts grounded enemies that way), and don't swing at an enemy out of reach (steer toward it)
+    bool hold = lightish && foeLanded && !(c.fast && fabsf(foeDx) < 70.f && fabsf(foeDy) < 25.f);
+    if (c.fast && fabsf(foeDx) > 110.f) hold = true;
+    if (c.apexPending) hold = true;
+    bool go = false;
+    if (!hold) {
+        if (c.fast && !c.salvage) {
+            int L = (int)strlen(c.air); char nx = c.air[c.aIdx % L];
+            go = !c.pressed && (!c.pressAt || !c.lastCh || now - c.pressAt >= AirFastGapMs(c.lastCh, nx, c.pvp));
+        } else go = ready();
+    }
+    if (go) {
+        if (c.salvage) {
+            static const char kSalv[] = "XYXA";
+            if (c.salvIdx < 4) { char ch = kSalv[c.salvIdx++]; press(ch == 'Y' ? kPadY : ch == 'A' ? kPadA : kPadX); }
+            else return end(foeLanded ? "landed" : "done");
+        } else {
+            if (c.stringsMax && c.strings >= c.stringsMax) return end("done");
+            int L = (int)strlen(c.air); char ch = c.air[c.aIdx % L];
+            press(ch == 'Y' ? kPadY : ch == 'A' ? kPadA : kPadX);
+            if (++c.aIdx % L == 0) ++c.strings;
+        }
+    }
+    // direction: toward the enemy on X presses; float in place (no stick) during a Y press and its follow-through; heavy stays put
+    const bool yPhase = c.btn == kPadY && c.pressAt && now - c.pressAt < (c.fast ? 170u : c.minGapY);
+    out.lx = (heavy || yPhase) ? 0 : toward;
+    out.ly = heavy ? 0 : depth;
     if (c.pressed) out.buttons = c.btn;
     return true;
 }

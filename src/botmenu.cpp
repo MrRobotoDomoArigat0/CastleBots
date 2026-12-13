@@ -217,6 +217,11 @@ static bool BobDrive(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG no
         return true;
     }
     b.wasStarted = true;
+    {   // v0.7.9-fix1: say which board this round is (the levels differ in size; the board used to be clamped to 20x20)
+        static int lw = -1, lh = -1, lx = 0, ly = 0;
+        if (gs.bobW != lw || gs.bobH != lh || gs.bobMinX != lx || gs.bobMinY != ly) { lw = gs.bobW; lh = gs.bobH; lx = gs.bobMinX; ly = gs.bobMinY;
+            Log("bots: back off barbarian: board %dx%d, tiles x %d..%d, y %d..%d", lw, lh, lx, lx + lw - 1, ly, ly + lh - 1); }
+    }
     // our player actor (port index 0-based = game pad)
     const GameSnapshot::BobActor* me = nullptr;
     for (int i = 0; i < gs.bobActorCount; ++i) { const auto& A = gs.bobActors[i];

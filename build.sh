@@ -15,7 +15,7 @@ mkdir -p "$TP" "$OUT" "$OBJ"
 
 CC=i686-w64-mingw32-gcc
 CXX=i686-w64-mingw32-g++
-COMMON="-O2 -m32 -march=i686 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0601"
+COMMON="-ffile-prefix-map=$(pwd)=. -O2 -m32 -march=i686 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0601"
 INC="-I$SRC -I$TP/imgui -I$TP/imgui/backends -I$TP/minhook/include"
 CXXFLAGS="$COMMON -std=c++17 -fno-exceptions -fno-rtti -Wall -Wno-unused-function $INC -DIMGUI_USER_CONFIG=\"cb_imconfig.h\""
 CFLAGS="$COMMON -w -I$TP/minhook/include"
@@ -37,4 +37,5 @@ $CXX -shared -o "$OUT/dinput8.dll" "${objs[@]}" "$SRC/dinput8.def" \
   -Wl,--enable-stdcall-fixup -Wl,--dynamicbase -Wl,--nxcompat -Wl,--subsystem,windows -s \
   -luser32 -lgdi32 -ldwmapi
 
+python3 "$(dirname "$0")/scripts/scrub_paths.py" "$OUT/dinput8.dll"
 echo "Built $OUT/dinput8.dll ($(stat -c %s "$OUT/dinput8.dll") bytes)"

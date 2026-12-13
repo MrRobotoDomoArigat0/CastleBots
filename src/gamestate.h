@@ -129,6 +129,8 @@ struct GsThing {            // enemy, pickup or breakable
     // and fish. -1 = not read.
     float weight = -1, weightPlus = -1;
     int   tossable = -1;        // 1 / 0 / -1 unknown
+    bool  player = false;       // v0.8.0-test1: a player stood in as the target of an arena / brawl fight
+    DWORD id = 0;               // v0.8.0-test1: the enemy clip's address (stable while it lives; for once-per-enemy logs)
 };
 // v0.7.3-test3: home castle training room (LEVEL2 / LEVEL59) archery targets p_game.bullseye1..3 (f_AddObject'ed
 // objects with arrowhit_function = f_ArrowHitBullseye). An arrow sticks when its ground y is inside zone.y +- zone.h and
@@ -367,10 +369,13 @@ struct GameSnapshot {
     int   bobState = -1;        // o_game.n_gameState
     bool  bobStarted = false, bobOver = false;
     int   bobMinX = 0, bobMinY = 0, bobW = 0, bobH = 0;
-    static const int kBobMaxTiles = 20 * 20;
-    unsigned char bobBlocked[400] = {};   // 1 = no tile or b_hasCollision
-    unsigned char bobButton[400] = {};    // tile.n_button (0..3): which button hops there (Y, B, A, X)
-    unsigned char bobLava[400] = {};      // tile graphic frame 7 = lava
+    // v0.7.9-fix1: the biggest Back Off Barbarian level is 28x16 (448 tiles), 20x22 and 18x19 exist too; the board used to be clamped to
+    // 20x20, which put every tile of the wider levels (22 and 28 wide) on the wrong index.
+    static const int kBobMaxW = 32, kBobMaxH = 24;
+    static const int kBobMaxTiles = kBobMaxW * kBobMaxH;
+    unsigned char bobBlocked[kBobMaxTiles] = {};   // 1 = no tile or b_hasCollision
+    unsigned char bobButton[kBobMaxTiles] = {};    // tile.n_button (0..3): which button hops there (Y, B, A, X)
+    unsigned char bobLava[kBobMaxTiles] = {};      // tile graphic frame 7 = lava
     struct BobActor { bool used = false, player = false, enemy = false, moving = false; int port = -1; int tx = 0, ty = 0; int ptx = 0, pty = 0; bool prev = false; };
     BobActor bobActors[32];
     int   bobActorCount = 0;

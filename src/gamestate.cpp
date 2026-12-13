@@ -620,7 +620,7 @@ static void ReadBob(BYTE* og, GameSnapshot& s) {
         int mx = (int)GetNum(lv, "n_maxX"), my = (int)GetNum(lv, "n_maxY");
         s.bobW = mx - s.bobMinX; s.bobH = my - s.bobMinY;
         if (s.bobW < 0) s.bobW = 0; if (s.bobH < 0) s.bobH = 0;
-        if (s.bobW > 20) s.bobW = 20; if (s.bobH > 20) s.bobH = 20;
+        if (s.bobW > GameSnapshot::kBobMaxW) s.bobW = GameSnapshot::kBobMaxW; if (s.bobH > GameSnapshot::kBobMaxH) s.bobH = GameSnapshot::kBobMaxH;
         for (int y = 0; y < s.bobH; ++y) for (int x = 0; x < s.bobW; ++x) {
             int idx = x + y * s.bobW;
             AsVal v; BYTE* t = (ArrayAt(tiles, idx, v) && v.obj) ? v.obj : nullptr;
@@ -1052,6 +1052,7 @@ static bool JobStep(BYTE* ctx) {
                 BYTE* e = GetObj(r.game2, Indexed("e", g_job.next));
                 if (!e || !GetBool(e, "alive")) continue;
                 GsThing& t = s.enemies[s.enemyCount++];
+                t.id = (DWORD)(uintptr_t)e;
                 t.x = GetNum(e, "x"); t.y = GetNum(e, "y"); t.bodyY = GetNum(e, "body_y");
                 t.health = GetNum(e, "health");
                 t.onScreen = OnScreen(s, t.x);

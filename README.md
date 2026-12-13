@@ -1,4 +1,4 @@
-# Castle Bots v0.7.9
+# Castle Bots v0.8.0
 
 **By [MrRobotoDomoArigato](https://www.youtube.com/@MrRobotoDomoArigato)**
 
@@ -28,10 +28,10 @@ C:\Program Files (x86)\Steam\steamapps\common\CastleCrashers
 
 The zip also includes a default castlebots.ini. If you do not already have one in the game folder, you can copy it in, or just start the game and Castle Bots will create it. If you already have a castlebots.ini from an earlier version, keep yours -- new settings are added to it automatically on the next launch.
 
-Some antivirus tools flag proxy dinput8.dll files like this one. That can be a false positive. The v0.7.9 build is:
+Some antivirus tools flag proxy dinput8.dll files like this one. That can be a false positive. The v0.8.0 build is:
 
-- sha256: f3e6747aa466f412b434e6852e60314bced58d1711283e69fec2635e091774c4
-- Size: 1,681,920 bytes
+- sha256: 783a2d37c0d01e56c6d81027082b8b5b6d543cd188fbbab1a6cfa78b2d2e247d
+- Size: 1,717,760 bytes
 
 If a scanner complains, compare the file's hash before you add an exception.
 
@@ -51,7 +51,7 @@ Bots join empty slots at character select, walk to the character you picked, and
 
 ## What the bots can do
 
-A short list of what is in v0.7.9:
+A short list of what is in v0.8.0:
 
 - Fight alongside you: melee combos, jump attacks, heavy attacks, magic, and the bow (including jump-arrows).
 - Use items they are holding: throw bombs at groups or big targets, and eat sandwiches when their health is low (below 33%) to go beefy and fight aggressively (they also rip sandwich doors when needed). The bow is their main item; after using another item they switch back to it. They do not switch to or throw the boomerang. The horn is used only at the Hawkster mud and the Flooded Temple door.
@@ -66,21 +66,32 @@ A short list of what is in v0.7.9:
 - Wiggle out of ice the same way as the sand worm.
 - Break purple crystals.
 - Buy sandwiches in shops the same way they buy bombs: when a shop offers one, they can afford it and they hold fewer than 3.
-- Air juggle combos on regular enemies (new, still early; on by default, air_combos = 0 in castlebots.ini turns them off).
+- Air juggle combos: they jump in, launch enemies and keep hitting them in the air, with a different juggle for light, medium and heavy enemies. They also juggle in the arena and in player fights. On by default; air_combos = 0 in castlebots.ini turns them off.
 - Buy up to 5 potions in shops when they can afford them, keeping enough gold for a sandwich if a sandwich door is ahead.
 - Back Off Barbarian: keep moving around the board (away from corners, edges and each other), hop clear of barbarians and lava, and grab the extra-life potion when it's safe.
 - Arena: in the arena select menu, bots move to the mode you picked and ready up when you do. They play Melee, Quickdraw (close to arrow range, line up on the target's row, avoid pillars, dodge arrows), Treasure Hunt (chase a pile of loot after a jackpot dig, then go back to digging) and Beefy (go after the chickens first, then fight the other players; mash X in grapples).
 - Quitting to the title screen turns every bot off and unlocks them. Their character choices are kept. Turn them back on in the F7 menu when you want them.
 
-## What's new in 0.7.9
+## What's new in 0.8.0
+
+- Bots now do basic air juggling. They jump in, launch an enemy and keep hitting it while it is in the air. Light, medium and heavy enemies each get a different juggle.
+- Light enemies (like the Barbarians) get the longest juggle: a quick jump-in, then fast strings of X and Y hits, re-jumping to stay with the enemy and turning to follow it as it moves, for several seconds if it keeps going.
+- Bots also juggle in the arena and in player fights, not just in the campaign. Against a player they open with a quick run of X hits and use air spins once they have unlocked them. Bosses are still never juggled this way.
+- Bots start juggles more often and from a little further away than before.
+- Fix: a juggle could carry over into the next level. It now ends on its own if the fight it was in is gone.
+- The log now notes when a bot starts and ends a juggle, which helps when reporting a problem.
+- Air juggles can still be turned off with air_combos = 0 in castlebots.ini.
+
+## What was new in 0.7.9
 
 - Bots now break the purple crystals (levels 53, 55 and 56).
 - Sandwich purchase fix: bots buy sandwiches at shops the same way they buy bombs.
 - Sandwiches are only eaten when a bot's health is low (below 33%). The bot then fights aggressively while it is beefy. The volcano boss still uses sandwiches, and the sandwich door is unchanged.
--  Beefy arena fix: bots go after the chickens more instead of just fighting each other.
+- Beefy arena fix: bots go after the chickens instead of fighting each other.
 - Menu fix: the F7 menu has a Close menu item, and bots turn on in order (P2, then P3, then P4) and stay locked on until you return to the main menu. This also fixes the character select mix-ups when bots were switched on and off.
 - Bots no longer drink potions on their own. The game uses a potion automatically when a player holding one is knocked down.
 - Back Off Barbarian: the bots keep hopping every round.
+- Back Off Barbarian: fixed bots freezing on wider boards (later rounds).
 - Training room: each bot shoots one arrow into its own target.
 - Air juggle combos on regular enemies are new and still early. They are on by default and can be turned off with air_combos = 0 in castlebots.ini.
 
@@ -91,7 +102,7 @@ On the first launch, Castle Bots creates castlebots.ini in the game folder next 
 The default file is:
 
 ```ini
-; Castle Bots settings (v0.7.9). Edit with the game closed, then start the game.
+; Castle Bots settings (v0.8.0). Edit with the game closed, then start the game.
 ; Lines starting with ; or # are comments. Bad or missing values fall back to the default
 ; and are noted once in castlebots.log.
 
@@ -126,7 +137,8 @@ bob_hop_delay_ms = 1000
 item_wait_seconds = 3
 
 ; Air juggle combos on regular enemies: 1 = on, 0 = off (default 1). The bots launch and juggle enemies by weight
-; (light: jump X X Y Y; medium: X Y Y; heavy: Y Y X X; beefy: X X X Y then the air string). Never vs players or bosses.
+; (light: jump, then X X X Y Y repeated; medium: X Y Y; heavy: Y Y X X; beefy: X X X Y then the air string).
+; Also used in the arena and against players. Never vs bosses (see air_juggles for the boss juggles).
 air_combos = 1
 ```
 
@@ -154,7 +166,7 @@ C:\Program Files (x86)\Steam\steamapps\common\CastleCrashers\castlebots.log
 
 (If you installed the game somewhere else, it is in that same folder.)
 
-How it behaves: by default the log stays small. It records startup, errors, F7 menu changes, character select, level and boss changes, deaths, revives, and when a bot gets stuck or a catapult or door fails -- not every step a bot takes. A new session starts with a banner like ==== Castle Bots v0.7.9 ... attached ====.
+How it behaves: by default the log stays small. It records startup, errors, F7 menu changes, character select, level and boss changes, deaths, revives, and when a bot gets stuck or a catapult or door fails -- not every step a bot takes. A new session starts with a banner like ==== Castle Bots v0.8.0 ... attached ====.
 
 If castlebots.log is already over about 1 MB when the game starts, that file is renamed to castlebots.old.log (replacing any older one) and a fresh castlebots.log is started. During play the current file is rotated the same way if it reaches about 1 MB. At most those two files are kept. Copy the log out after a problem if you want to keep that session.
 
@@ -193,7 +205,7 @@ The player release is just `dinput8.dll`. If you want to build it yourself:
 
 - To run the tests: **Wine** that can run 32-bit Windows executables, with a 32-bit Wine prefix, for example:
 
-  `export WINEPREFIX=$HOME/.wine32`
+  `export WINEPREFIX=<your 32-bit Wine prefix>`
 
 Third-party sources (MinHook, Dear ImGui) are already under `src/third_party/`. `./build.sh` will clone them if they are missing.
 
@@ -208,10 +220,10 @@ This writes `out/dinput8.dll`. You can also run `make`.
 ### Run the tests
 
 ```bash
-export WINEPREFIX=$HOME/.wine32
+export WINEPREFIX=<your 32-bit Wine prefix>
 bash test/runall.sh
 bash test/kb.sh
 ```
 
-`test/runall.sh` links the test suites against `build/*.o` and runs them under Wine. It does not overwrite `out/dinput8.dll`. `test/kb.sh` runs the keyboard test. `test/runall.sh` uses your `WINEPREFIX` if it is set, otherwise `$HOME/.wine32`.
+`test/runall.sh` links the test suites against `build/*.o` and runs them under Wine. It does not overwrite `out/dinput8.dll`. `test/kb.sh` runs the keyboard test. `test/runall.sh` uses your `WINEPREFIX` if it is set, otherwise Wine's default prefix.
 

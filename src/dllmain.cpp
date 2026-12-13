@@ -29,7 +29,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         LogInit();
         char exe[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        Log("==== Castle Bots v0.7.9 (2026-12-11) (by MrRobotoDomoArigato) attached to '%s' (pid %lu) ====",
+        Log("==== Castle Bots v0.8.0 (2026-12-13) (by MrRobotoDomoArigato) attached to '%s' (pid %lu) ====",
             exe, (unsigned long)GetCurrentProcessId());
         // No heavy work under the loader lock: do everything in a worker thread.
         HANDLE t = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);

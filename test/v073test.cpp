@@ -66,50 +66,131 @@ int main() {
         e = Enemy(0, 0); e.flying = true; Check(EnemyWeightClass(e) == kWtUnjuggleable, "flier -> unjuggleable");
     }
     if (Run(scen, "combo")) {
-        // simulate the player: a jump is airborne from 60 ms to 700 ms after A; `punching` for 200 ms after X, 300 ms after Y
-        struct R { int presses; char seq[64]; int n; int minGapX, minGapY; bool lxOk; int jumps; ULONGLONG dur; };
-        auto sim = [](int cls, bool foeStays) {
-            R r = {}; r.minGapX = r.minGapY = 99999; r.lxOk = true;
-            AirCombo c; ULONGLONG now = 1000000, t0 = now; AirComboStart(c, cls, 1, now);
-            ULONGLONG jumpAt = 0, punchUntil = 0, lastPress = 0; WORD prev = 0; WORD lastBtn = 0;
+        // v0.8.0-test1 sim: the bot's jump is airborne 60..800 ms after A (body arc to -100); the target is launched by a
+        // hit while it's in reach (X: 450 ms of air, Y: 700 ms; body falls linearly from -60), unless relaunch is off
+        struct R { int presses; char seq[96]; int n; int minGapX, minGapY, maxGapH; bool yFloat, xToward; int jumps, maxLx; ULONGLONG dur;
+                   const char* why; int strings; float myBodyAtFirstY; ULONGLONG airMs; int firstHitMs; int minGapXX; };
+        struct Opt { bool foeStays = true; int launches = 999; bool spin = false; bool low = false; bool knockAway = false; bool foeHigh = false; bool pvp = false; };
+        auto sim = [](int cls, Opt op) {
+            R r = {}; r.minGapX = r.minGapY = r.minGapXX = 99999; r.yFloat = r.xToward = true; r.myBodyAtFirstY = 1; r.firstHitMs = -1; WORD prevHit = 0; ULONGLONG firstJump = 0;
+            AirCombo c; ULONGLONG now = 1000000, t0 = now; AirComboStart(c, cls, 1, now, op.spin, op.low, op.pvp);
+            ULONGLONG jumpAt = 0, punchUntil = 0, lastPress = 0, foeUp = 0, foeUpLen = 1; WORD prev = 0; WORD lastBtn = 0; int launches = 0;
             for (int f = 0; f < 400; ++f, now += 16) {
-                bool air = jumpAt && now - jumpAt > 60 && now - jumpAt < 800;   // air attacks keep the player up a little
+                bool air = jumpAt && now - jumpAt > 60 && now - jumpAt < 800;
+                float t = jumpAt ? (now - jumpAt) / 800.f : 0, myBody = air ? -400.f * t * (1 - t) : 0.f;
+                float foeBody = now < foeUp ? (op.foeHigh ? -60.f : -60.f * (float)(foeUp - now) / (float)foeUpLen) : 0.f;
+                bool away = op.knockAway && launches >= op.launches && now >= foeUp;
                 VPadState o;
-                if (!AirComboStep(c, air, now < punchUntil, 40, 0, foeStays || now - t0 < 600, now, o)) break;
+                if (!AirComboStep(c, air, now < punchUntil, away ? 150.f : 40.f, 0, op.foeStays || now - t0 < 600, now, o, foeBody, myBody)) break;
                 WORD b = o.buttons & ~prev; prev = o.buttons;
-                if (b & kPadA) { jumpAt = now; ++r.jumps; if (r.n < 63) r.seq[r.n++] = 'A'; }
+                if (b && getenv("V073DBG")) printf("    %d ms: %s%s%s air %d stage %d aIdx %d rej %d foeBy %.0f\n", (int)(now - t0), (b & kPadA) ? "A" : "", (b & kPadX) ? "X" : "", (b & kPadY) ? "Y" : "", air, c.stage, c.aIdx, c.rejumps, foeBody);
+                if (b & kPadA) { if (!air) { jumpAt = now; ++r.jumps; lastPress = 0; if (!firstJump) firstJump = now; } if (r.n < 95) r.seq[r.n++] = 'A'; }   // gaps are measured within one jump
                 if (b & (kPadX | kPadY)) {
-                    if (lastPress) { int gap = (int)(now - lastPress); if (lastBtn == kPadX && gap < r.minGapX) r.minGapX = gap; if (lastBtn == kPadY && gap < r.minGapY) r.minGapY = gap; }
+                    if (lastPress) { int gap = (int)(now - lastPress); if (lastBtn == kPadX && gap < r.minGapX) r.minGapX = gap; if (lastBtn == kPadY && gap < r.minGapY) r.minGapY = gap;
+                                     if (gap > r.maxGapH) r.maxGapH = gap; }
+                    if ((b & kPadY) && r.myBodyAtFirstY > 0) r.myBodyAtFirstY = myBody;
+                    if (r.firstHitMs < 0 && firstJump) r.firstHitMs = (int)(now - firstJump);
+                    if ((b & kPadX) && prevHit == kPadX && lastPress && (int)(now - lastPress) < r.minGapXX) r.minGapXX = (int)(now - lastPress);
+                    prevHit = (b & kPadY) ? kPadY : kPadX;
                     lastPress = now; lastBtn = (b & kPadY) ? kPadY : kPadX; punchUntil = now + ((b & kPadY) ? 300 : 200);
-                    ++r.presses; if (r.n < 63) r.seq[r.n++] = (b & kPadY) ? 'Y' : 'X';
+                    ++r.presses; if (r.n < 95) r.seq[r.n++] = (b & kPadY) ? 'Y' : 'X';
+                    if (launches < op.launches && !away) { ++launches; foeUpLen = (b & kPadY) ? 700 : 450; foeUp = now + foeUpLen; }
                 }
-                if (air && o.lx <= 0) r.lxOk = false;
+                if (air && lastPress) {
+                    bool yPh = lastBtn == kPadY && now - lastPress < 160;
+                    if (yPh && o.lx != 0) r.yFloat = false;
+                    if (!yPh && lastBtn == kPadX && o.lx <= 0 && cls != kWtHeavy) r.xToward = false;
+                }
+                if (abs(o.lx) > r.maxLx) r.maxLx = abs(o.lx);
                 r.dur = now - t0;
             }
+            r.why = c.endReason; r.strings = c.strings; r.airMs = c.airMs;
             r.seq[r.n] = 0; return r;
         };
-        printf("== air combo driver\n");
-        R l = sim(kWtLight, true);
-        printf("  light: %s (%d presses, %d jumps, %llu ms, min gaps X %d Y %d)\n", l.seq, l.presses, l.jumps, l.dur, l.minGapX, l.minGapY);
-        { char hits[64] = {}; int n = 0; for (int i = 0; l.seq[i]; ++i) if (l.seq[i] != 'A') hits[n++] = l.seq[i];
-          Check(l.seq[0] == 'A' && n >= 8 && !strncmp(hits, "XXYYXXYY", 8), "light: jump, then X X Y Y repeated in the air (across re-jumps)"); }
-        Check(l.jumps >= 2 && l.jumps <= 4, "light: re-jumps while the enemy is still in reach (max 3)");
-        Check(l.lxOk, "light: holds toward the enemy while airborne");
-        Check(l.minGapX >= 170 && l.minGapY >= 280, "presses paced to the attack frames (X >= 170 ms, Y >= 280 ms)");
-        Check(l.dur <= 4100, "ends within the 4 s cap");
-        R m = sim(kWtMedium, true);
-        printf("  medium: %s\n", m.seq);
-        Check(!strcmp(m.seq, "XYYXYY"), "medium: X Y Y twice, on the ground");
-        R h = sim(kWtHeavy, true);
-        printf("  heavy: %s\n", h.seq);
-        Check(!strcmp(h.seq, "YYXX"), "heavy: low Y Y X X");
-        R b = sim(kWtBeefy, true);
+        auto hitsOf = [](const R& r, char* h) { int n = 0; for (int i = 0; r.seq[i]; ++i) if (r.seq[i] != 'A') h[n++] = r.seq[i]; h[n] = 0; return n; };
+        printf("== air juggle driver (v0.8.0-test1)\n");
+        Opt d;
+        R l = sim(kWtLight, d);
+        printf("  light: %s (%d presses, %d jumps, %llu ms, min gaps X %d Y %d, end %s, airtime %llu)\n", l.seq, l.presses, l.jumps, l.dur, l.minGapX, l.minGapY, l.why, l.airMs);
+        { char h[96]; int n = hitsOf(l, h);
+          Check(l.seq[0] == 'A' && n >= 10 && !strncmp(h, "XXXYYXXXYY", 10), "v0.8.0-test3 light: jump, then X X X Y Y repeated in the air (as play-tested)"); }
+        Check(l.firstHitMs >= 300 && l.firstHitMs <= 450, "v0.8.0-test3 light: first hit at the top of the jump (300-450 ms after A; play-tested median 422)");
+        Check(l.minGapXX >= 125 && l.minGapXX <= 160, "v0.8.0-test3 light: X X X fast (~130 ms apart, play-tested median 132)");
+        Check(l.jumps >= 2 && l.jumps <= 5, "light: re-jumps while the enemy is still in reach (max 4)");
+        Check(l.xToward, "light: holds toward the enemy on X presses");
+        Check(l.yFloat, "light: lets go of the stick on Y presses (floats in place)");
+        Check(l.minGapX >= 125 && l.minGapY >= 135, "light: never faster than the play-tested gaps (X >= 125 ms, Y >= 135 ms)");
+        Check(l.dur <= 6100, "light: ends within the 6 s cap (the human stayed up ~6 s)");
+        Check(l.airMs > 0, "air time of the target is tracked");
+        Opt ld; ld.launches = 2; ld.knockAway = true;
+        R l2 = sim(kWtLight, ld);
+        printf("  light, target lands out of reach: %s (end %s, %d jumps)\n", l2.seq, l2.why, l2.jumps);
+        Check((!strcmp(l2.why, "landed") || !strcmp(l2.why, "done")) && l2.jumps <= 2 && l2.dur < 2500, "light: target down and knocked out of reach -> the juggle ends (one follow-up jump at most while it was still up)");
+        Opt mh; mh.foeHigh = true;
+        R m = sim(kWtMedium, mh);
+        printf("  medium: %s (min gaps X %d Y %d, strings %d, end %s)\n", m.seq, m.minGapX, m.minGapY, m.strings, m.why);
+        { char h[96]; hitsOf(m, h);
+          Check(m.seq[0] == 'A' && !strncmp(h, "XYYXYY", 6), "medium: launch jump, then X Y Y rounds in the air"); }
+        Check(m.minGapX >= 330 && m.minGapY >= 330, "medium: spaced presses (~3 per second, >= 330 ms)");
+        Check(m.strings <= 4 && m.jumps >= 1 && m.jumps <= 3, "medium: at most 4 rounds; re-jumps (max 2) only while the target is still up");
+        Opt md; md.launches = 3;
+        R m2 = sim(kWtMedium, md);
+        printf("  medium, target dropping: %s (end %s)\n", m2.seq, m2.why);
+        Check(strstr(m2.seq, "XYXA") != nullptr, "medium: X Y X A salvage when the target drops low");
+        Check(!strcmp(m2.why, "done") || !strcmp(m2.why, "landed"), "medium: ends after the salvage");
+        R h = sim(kWtHeavy, d);
+        printf("  heavy (no spin): %s (body at first Y %.0f, min gaps X %d Y %d, end %s)\n", h.seq, h.myBodyAtFirstY, h.minGapX, h.minGapY, h.why);
+        Check(!strncmp(h.seq, "AYYXX", 5), "heavy without the spin: a single jump, then Y Y X X");
+        Check(h.myBodyAtFirstY > -35.f, "heavy: Y Y X X starts low, just before landing");
+        Check(h.minGapX >= 170 && h.minGapY >= 170 && h.minGapY <= 220, "heavy: fast presses (~5-6 per second)");
+        Opt hs; hs.spin = true;
+        R h2 = sim(kWtHeavy, hs);
+        printf("  heavy (spin): %s\n", h2.seq);
+        Check(!strncmp(h2.seq, "AAYYXX", 6), "heavy with the spin unlocked: A A spin start, then Y Y X X");
+        R b = sim(kWtBeefy, d);
         printf("  beefy: %s\n", b.seq);
-        Check(!strncmp(b.seq, "XXXYAXXY", 8), "beefy: launcher X X X Y, then jump + air X X Y ...");
-        R u = sim(kWtUnjuggleable, true);
+        Check(!strncmp(b.seq, "XXXYAXXY", 8), "beefy: launcher X X X Y, then jump + air X X Y ... (unchanged)");
+        R u = sim(kWtUnjuggleable, d);
         Check(u.presses == 0 && u.jumps == 0, "unjuggleable: no combo (normal logic)");
-        R g = sim(kWtLight, false);
-        Check(g.dur < 700, "target lost -> combo stops");
+        Opt g; g.foeStays = false;
+        R gl = sim(kWtLight, g);
+        Check(gl.dur < 700 && !strcmp(gl.why, "lost"), "target lost -> juggle stops ('lost')");
+        Opt lo; lo.low = true;
+        R al = sim(kWtLight, lo);
+        printf("  arena mob (light, kept low): %s (%d jumps, max stick %d)\n", al.seq, al.jumps, al.maxLx);
+        Check(al.jumps <= 3 && al.maxLx <= 16000 && al.presses >= 4, "arena mob: light juggle kept lower (half push, at most 2 re-jumps)");
+        GsThing pe = Enemy(0, 0); pe.player = true; pe.weight = 0; pe.weightPlus = 1;
+        Check(EnemyWeightClass(pe) == kWtMedium, "a player target -> medium");
+        // v0.8.0-test3: arena vs a player = the play-tested arena string
+        Opt pv; pv.pvp = true; pv.spin = true;
+        R p1 = sim(kWtMedium, pv);
+        printf("  vs player (spin): %s (first hit %d ms, min X>X %d, end %s)\n", p1.seq, p1.firstHitMs, p1.minGapXX, p1.why);
+        Check(!strncmp(p1.seq, "AXXXXA", 6), "v0.8.0-test3 vs player: jump, X X X X, then an air A (spin) - as play-tested in the arena");
+        Check(p1.firstHitMs >= 200 && p1.firstHitMs <= 330 && p1.minGapXX >= 120 && p1.minGapXX <= 150, "v0.8.0-test3 vs player: first hit ~230 ms after A, X X X X ~125 ms apart");
+        Opt pn2; pn2.pvp = true;
+        R p2 = sim(kWtMedium, pn2);
+        printf("  vs player (no spin): %s\n", p2.seq);
+        { char h[96]; hitsOf(p2, h); Check(p2.seq[0] == 'A' && !strncmp(h, "XXXXYY", 6), "v0.8.0-test3 vs player without the spin: X X X X Y Y"); }
+        R mm = sim(kWtMedium, mh);
+        { char h[96]; hitsOf(mm, h); Check(!strncmp(h, "XYYXYY", 6) && mm.minGapX >= 330, "v0.8.0-test3 medium enemy: X Y Y string and spacing unchanged (no medium enemy in the play-tests)"); }
+        {   // steering: the target crosses under the bot -> it turns; depth offset -> the stick follows it
+            AirCombo c; ULONGLONG now = 2000000; AirComboStart(c, kWtLight, 1, now); VPadState o; bool air = false; ULONGLONG ja = 0; WORD pv2 = 0;
+            int lxNeg = 0, lyNeg = 0;
+            for (int f = 0; f < 60; ++f, now += 16) {
+                air = ja && now - ja > 60 && now - ja < 800;
+                float t = ja ? (now - ja) / 800.f : 0, by = air ? -400.f * t * (1 - t) : 0.f;
+                bool late = f > 30;
+                if (!AirComboStep(c, air, false, late ? -40.f : 40.f, late ? 20.f : 0.f, true, now, o, -40.f, by)) break;
+                WORD b = o.buttons & ~pv2; pv2 = o.buttons; if ((b & kPadA) && !air) ja = now;
+                if (late && o.lx < 0) ++lxNeg;
+                if (late && o.ly < 0) ++lyNeg;
+            }
+            Check(lxNeg > 0, "v0.8.0-test3: turns with a target that crossed under it (stick toward the new side)");
+            Check(lyNeg > 0, "v0.8.0-test3: follows the target's depth in the air (stick down for a target lower on screen)");
+            AirCombo s2; ULONGLONG t2 = 3000000; AirComboStart(s2, kWtLight, 1, t2); VPadState o2;
+            AirComboStep(s2, false, false, 40, 0, true, t2, o2, 0, 0);
+            Check(!AirComboStep(s2, false, false, 40, 0, true, t2 + 5000, o2, 0, 0) && !strcmp(s2.endReason, "stale"), "v0.8.0-test3: a juggle not stepped for seconds (level change) ends as 'stale'");
+        }
     }
     if (Run(scen, "sandwich")) {
         printf("== sandwich decision\n");
@@ -172,6 +253,55 @@ int main() {
         Check(a1 >= 2 && y1 >= 2, "air_combos = 1: jump + X X Y Y strings on a light enemy");
         Check(x0 >= 4, "air_combos = 0: still fights with the old X combos");
         Check(a1 > a0, "air_combos = 0: fewer jumps (the combo driver is off)");
+        g_Ini = BotIni();
+    }
+    if (Run(scen, "arenajuggle")) {
+        printf("== v0.8.0-test1: juggles in the arena against a player (medium), and on arena mobs\n");
+        auto fight = [&](bool on, int& aPress, int& yPress) {
+            g_Ini = BotIni(); g_Ini.airCombos = on; BotAiTestNoEntryGrace(true);
+            for (int k = 0; k < 3; ++k) BotAiReset(k);
+            g_BotConfig.slot[0].enabled = true; g_BotConfig.slot[1].enabled = false; g_BotConfig.slot[2].enabled = false;
+            ULONGLONG now = 7000000; float px = 360; ULONGLONG jumpAt = 0; WORD prev = 0;
+            aPress = yPress = 0;
+            for (int f = 0; f < 500; ++f, now += 16) {
+                GameSnapshot gs = Base(1); gs.entrySeq = 7; gs.level = 46; gs.arenaBattle = true; gs.arenaMode = 0; gs.vsFight = true;
+                gs.players[1].x = px; gs.players[1].level = 2; gs.players[1].magic = 0;
+                gs.players[0].x = px + 40; gs.players[0].facing = -1;
+                bool air = jumpAt && now - jumpAt < 650; gs.players[1].jumping = air; gs.players[1].bodyY = air ? -60.f : 0.f;
+                VPadState v = BotAiTick(0, 1, gs, now);
+                WORD b = v.buttons & ~prev; prev = v.buttons;
+                if ((b & kPadA) && !air) { jumpAt = now; ++aPress; }
+                if (b & kPadY) ++yPress;
+            }
+        };
+        int a1, y1, a0, y0;
+        fight(true, a1, y1); fight(false, a0, y0);
+        printf("  vs player: on A %d Y %d | off A %d Y %d\n", a1, y1, a0, y0);
+        Check(a1 >= 1 && y1 >= 2 && a1 > a0, "arena vs a player: the bot juggles (jump + X Y Y)");
+        LogFlush();
+        char buf[1 << 16] = {}; FILE* fp = fopen("v073test.log", "rb");
+        if (fp) { fread(buf, 1, sizeof(buf) - 1, fp); fclose(fp); }
+        Check(strstr(buf, "class=medium") && strstr(buf, "target=player"), "player target logged as class=medium (target=player)");
+        // arena mob, weight 2 (arena level weights 1-3): light juggle kept low
+        g_Ini = BotIni(); g_Ini.airCombos = true; BotAiTestNoEntryGrace(true);
+        for (int k = 0; k < 3; ++k) BotAiReset(k);
+        g_BotConfig.slot[0].enabled = true; g_BotConfig.slot[1].enabled = false; g_BotConfig.slot[2].enabled = false;
+        ULONGLONG now = 9000000; ULONGLONG jumpAt = 0; WORD prev = 0; int am = 0;
+        for (int f = 0; f < 400; ++f, now += 16) {
+            GameSnapshot gs = Base(1); gs.entrySeq = 7; gs.level = 20; gs.arenaBattle = true; gs.arenaMode = 0;
+            gs.players[1].x = 360; gs.players[1].level = 2; gs.players[1].magic = 0;
+            bool air = jumpAt && now - jumpAt < 650; gs.players[1].jumping = air; gs.players[1].bodyY = air ? -60.f : 0.f;
+            GsThing e = Enemy(400, 300); e.weight = 2; e.weightPlus = 0; e.id = 0x5151; gs.enemies[gs.enemyCount++] = e; gs.enemiesOnScreen = 1;
+            VPadState v = BotAiTick(0, 1, gs, now);
+            WORD b = v.buttons & ~prev; prev = v.buttons;
+            if ((b & kPadA) && !air) { jumpAt = now; ++am; }
+        }
+        LogFlush();
+        memset(buf, 0, sizeof(buf)); fp = fopen("v073test.log", "rb");
+        if (fp) { fread(buf, 1, sizeof(buf) - 1, fp); fclose(fp); }
+        printf("  arena mob: %d jumps\n", am);
+        Check(am >= 1 && strstr(buf, "class=light(arena-low)"), "arena mob (weight 2): light juggle, kept low");
+        Check(strstr(buf, "juggle end P2: reason=") != nullptr, "juggle end line logged");
         g_Ini = BotIni();
     }
     if (Run(scen, "archery")) {
@@ -462,6 +592,34 @@ int main() {
             (void)gap; printf("  two unknown pads: P2 %d hops, P3 %d hops in 10 s\n", h2, h3);
             Check(h2 >= 3 && h3 >= 3, "both bots with an unknown pad still hop (each on its own actor)");
         }
+        // 5. v0.7.9-fix1: boards wider/bigger than the old 20x20 limit (levels are 22x11 and 28x16 in the game; the old clamp put every tile of a
+        //    22-wide level on the wrong index, so bots standing in it saw walls everywhere and never hopped). Bots must hop all over them.
+        for (int variant = 0; variant < 2; ++variant) {
+            const int W = variant ? 28 : 22, H = variant ? 16 : 11, MX = variant ? -13 : -10, MY = variant ? -8 : -5;
+            GameSnapshot gs; gs.bob = true; gs.bobStarted = true; gs.bobMinX = MX; gs.bobMinY = MY; gs.bobW = W; gs.bobH = H;
+            for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { int i = x + y * W; gs.bobBlocked[i] = 0; gs.bobButton[i] = (unsigned char)((x + 2 * y) % 4); }
+            g_BotConfig.status[1].gamePad = 2;
+            auto& P = gs.bobActors[gs.bobActorCount++]; P.used = P.player = true; P.port = 2; P.tx = variant ? 14 : 8; P.ty = variant ? 7 : 4;   // the far (right/bottom) edge: index >= 400 on the 28x16 board
+            static const int dx[4] = { 0, 1, 0, -1 }, dy[4] = { -1, 0, 1, 0 };
+            ULONGLONG now = 54000000 + variant * 1000000; WORD prevB = 0; int hops = 0, maxIdx = 0, minX2 = 999, maxX2 = -999, maxY2 = -999;
+            for (int e = 0; e < 40000; e += 16, now += 16) {
+                gs.tick = (DWORD)now; VPadState s; BotMenuDrive(1, 2, gs, now, s);
+                WORD face = s.buttons & (kPadA | kPadB | kPadX | kPadY);
+                if (face && !(prevB & (kPadA | kPadB | kPadX | kPadY))) {
+                    ++hops; int btn = (s.buttons & kPadY) ? 0 : (s.buttons & kPadB) ? 1 : (s.buttons & kPadA) ? 2 : 3;
+                    for (int d = 0; d < 4; ++d) { int nx = P.tx + dx[d], ny = P.ty + dy[d];
+                        int ix = nx - MX, iy = ny - MY; if (ix < 0 || iy < 0 || ix >= W || iy >= H) continue;
+                        if (gs.bobButton[ix + iy * W] == btn) { P.tx = nx; P.ty = ny; break; } }
+                }
+                prevB = s.buttons;
+                int ii = (P.tx - MX) + (P.ty - MY) * W; if (ii > maxIdx) maxIdx = ii;
+                if (P.tx < minX2) minX2 = P.tx; if (P.tx > maxX2) maxX2 = P.tx; if (P.ty > maxY2) maxY2 = P.ty;
+            }
+            printf("  %dx%d board: %d hops in 40 s, x %d..%d, deepest y %d, highest tile index %d\n", W, H, hops, minX2, maxX2, maxY2, maxIdx);
+            Check(hops >= 20, variant ? "a 28x16 board (448 tiles): the bot keeps hopping" : "a 22x11 board: the bot keeps hopping");
+            Check(maxX2 - minX2 >= 3, variant ? "28x16: it roams across the board, not just in one corner" : "22x11: it roams across the board, not just in one corner");
+        }
+        g_BotConfig.status[1].gamePad = 2;
     }
     if (Run(scen, "lock")) {
         printf("== F7 menu: bots turn on in order (P2, P3, P4) and stay on until the main menu\n");

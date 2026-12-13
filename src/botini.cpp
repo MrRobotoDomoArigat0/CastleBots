@@ -12,7 +12,7 @@ static char g_testPath[MAX_PATH] = {};
 void BotIniTestSetPath(const char* path) { lstrcpynA(g_testPath, path, MAX_PATH); }
 
 static const char* kDefaultIni =
-    "; Castle Bots settings (v0.7.9). Edit with the game closed, then start the game.\r\n"
+    "; Castle Bots settings (v0.8.0). Edit with the game closed, then start the game.\r\n"
     "; Lines starting with ; or # are comments. Bad or missing values fall back to the default\r\n"
     "; and are noted once in castlebots.log.\r\n"
     "\r\n"
@@ -47,7 +47,8 @@ static const char* kDefaultIni =
     "item_wait_seconds = 3\r\n"
     "\r\n"
     "; Air juggle combos on regular enemies: 1 = on, 0 = off (default 1). The bots launch and juggle enemies by weight\r\n"
-    "; (light: jump X X Y Y; medium: X Y Y; heavy: Y Y X X; beefy: X X X Y then the air string). Never vs players or bosses.\r\n"
+    "; (light: jump, then X X X Y Y repeated; medium: X Y Y; heavy: Y Y X X; beefy: X X X Y then the air string).\r\n"
+    "; Also used in the arena and against players. Never vs bosses (see air_juggles for the boss juggles).\r\n"
     "air_combos = 1\r\n";
 
 static void Trim(char* s) {
@@ -205,7 +206,7 @@ void BotIniLoad() {
     if (!strstr(buf, "air_combos")) {   // v0.7.3-test3: older inis lack the key; append it once
         HANDLE w = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         if (w != INVALID_HANDLE_VALUE) {
-            static const char kAdd3[] = "\r\n; Air juggle combos on regular enemies: 1 = on, 0 = off (default 1). Never vs players or bosses.\r\n"
+            static const char kAdd3[] = "\r\n; Air juggle combos on regular enemies: 1 = on, 0 = off (default 1). Also in the arena and vs players; never vs bosses.\r\n"
                                         "air_combos = 1\r\n";
             DWORD wr = 0; WriteFile(w, kAdd3, (DWORD)strlen(kAdd3), &wr, nullptr); CloseHandle(w);
             Log("ini: added air_combos = 1 to %s", path);

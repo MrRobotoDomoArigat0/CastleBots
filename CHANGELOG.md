@@ -1,5 +1,15 @@
 # Castle Bots changelog
 
+## v0.8.0 (2026-12-13)
+
+- Bots now do basic air juggling. They jump in, launch an enemy and keep hitting it while it is in the air. Light, medium and heavy enemies each get a different juggle.
+- Light enemies (like the Barbarians) get the longest juggle: a quick jump-in, then fast strings of X and Y hits, re-jumping to stay with the enemy and turning to follow it as it moves, for several seconds if it keeps going.
+- Bots also juggle in the arena and in player fights, not just in the campaign. Against a player they open with a quick run of X hits and use air spins once they have unlocked them. Bosses are still never juggled this way.
+- Bots start juggles more often and from a little further away than before.
+- Fix: a juggle could carry over into the next level. It now ends on its own if the fight it was in is gone.
+- The log now notes when a bot starts and ends a juggle, which helps when reporting a problem.
+- Air juggles can still be turned off with air_combos = 0 in castlebots.ini.
+
 ## v0.7.9 (2026-12-11)
 
 - Bots now break the purple crystals (levels 53, 55 and 56).
@@ -9,6 +19,7 @@
 - Menu fix: the F7 menu has a Close menu item, and bots turn on in order (P2, then P3, then P4) and stay locked on until you return to the main menu. This also fixes the character select mix-ups when bots were switched on and off.
 - Bots no longer drink potions on their own. The game uses a potion automatically when a player holding one is knocked down.
 - Back Off Barbarian: the bots keep hopping every round.
+- Back Off Barbarian: fixed bots freezing on wider boards (later rounds).
 - Training room: each bot shoots one arrow into its own target.
 - Air juggle combos on regular enemies are new and still early. They are on by default and can be turned off with air_combos = 0 in castlebots.ini.
 
