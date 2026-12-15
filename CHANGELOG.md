@@ -1,5 +1,11 @@
 # Castle Bots changelog
 
+## v0.8.1 (2026-12-14)
+
+- Fix: later-level enemies (Saracens, fencers, chainmail knights, industrialists and similar) were mistaken for bosses in bigger parties, because the game raises enemy health with more players and on Insane. Bots now only treat real bosses (the game's boss flag, very wide bodies, Stove Face, and a few boss types with no helmet and very high health) as bosses, so they juggle those enemies again and no longer use boss tactics (safe spots, minions first) on them.
+- Bosses and Stove Face are still never juggled and keep their boss tactics.
+- The log now explains skipped juggles: when a bot is in reach of an enemy it won't juggle (for example a boss), it writes a short summary line with the reason, the enemy's type, health and width. It writes at most one line per bot every 30 seconds, and never repeats the same one within 2 minutes.
+
 ## v0.8.0 (2026-12-13)
 
 - Bots now do basic air juggling. They jump in, launch an enemy and keep hitting it while it is in the air. Light, medium and heavy enemies each get a different juggle.

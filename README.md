@@ -1,4 +1,4 @@
-# Castle Bots v0.8.0
+# Castle Bots v0.8.1
 
 **By [MrRobotoDomoArigato](https://www.youtube.com/@MrRobotoDomoArigato)**
 
@@ -28,10 +28,10 @@ C:\Program Files (x86)\Steam\steamapps\common\CastleCrashers
 
 The zip also includes a default castlebots.ini. If you do not already have one in the game folder, you can copy it in, or just start the game and Castle Bots will create it. If you already have a castlebots.ini from an earlier version, keep yours -- new settings are added to it automatically on the next launch.
 
-Some antivirus tools flag proxy dinput8.dll files like this one. That can be a false positive. The v0.8.0 build is:
+Some antivirus tools flag proxy dinput8.dll files like this one. That can be a false positive. The v0.8.1 build is:
 
-- sha256: 783a2d37c0d01e56c6d81027082b8b5b6d543cd188fbbab1a6cfa78b2d2e247d
-- Size: 1,717,760 bytes
+- sha256: d7f279273a1070cc07caa550d334b6d53301fdf6bc0eeaeec1adb9d929aa0c1a
+- Size: 1,719,808 bytes
 
 If a scanner complains, compare the file's hash before you add an exception.
 
@@ -51,7 +51,7 @@ Bots join empty slots at character select, walk to the character you picked, and
 
 ## What the bots can do
 
-A short list of what is in v0.8.0:
+A short list of what is in v0.8.1:
 
 - Fight alongside you: melee combos, jump attacks, heavy attacks, magic, and the bow (including jump-arrows).
 - Use items they are holding: throw bombs at groups or big targets, and eat sandwiches when their health is low (below 33%) to go beefy and fight aggressively (they also rip sandwich doors when needed). The bow is their main item; after using another item they switch back to it. They do not switch to or throw the boomerang. The horn is used only at the Hawkster mud and the Flooded Temple door.
@@ -72,7 +72,13 @@ A short list of what is in v0.8.0:
 - Arena: in the arena select menu, bots move to the mode you picked and ready up when you do. They play Melee, Quickdraw (close to arrow range, line up on the target's row, avoid pillars, dodge arrows), Treasure Hunt (chase a pile of loot after a jackpot dig, then go back to digging) and Beefy (go after the chickens first, then fight the other players; mash X in grapples).
 - Quitting to the title screen turns every bot off and unlocks them. Their character choices are kept. Turn them back on in the F7 menu when you want them.
 
-## What's new in 0.8.0
+## What's new in 0.8.1
+
+- Fix: later-level enemies (Saracens, fencers, chainmail knights, industrialists and similar) were mistaken for bosses in bigger parties, because the game raises enemy health with more players and on Insane. Bots now only treat real bosses (the game's boss flag, very wide bodies, Stove Face, and a few boss types with no helmet and very high health) as bosses, so they juggle those enemies again and no longer use boss tactics (safe spots, minions first) on them.
+- Bosses and Stove Face are still never juggled and keep their boss tactics.
+- The log now explains skipped juggles: when a bot is in reach of an enemy it won't juggle (for example a boss), it writes a short summary line with the reason, the enemy's type, health and width. It writes at most one line per bot every 30 seconds, and never repeats the same one within 2 minutes.
+
+## What was new in 0.8.0
 
 - Bots now do basic air juggling. They jump in, launch an enemy and keep hitting it while it is in the air. Light, medium and heavy enemies each get a different juggle.
 - Light enemies (like the Barbarians) get the longest juggle: a quick jump-in, then fast strings of X and Y hits, re-jumping to stay with the enemy and turning to follow it as it moves, for several seconds if it keeps going.
@@ -102,7 +108,7 @@ On the first launch, Castle Bots creates castlebots.ini in the game folder next 
 The default file is:
 
 ```ini
-; Castle Bots settings (v0.8.0). Edit with the game closed, then start the game.
+; Castle Bots settings (v0.8.1). Edit with the game closed, then start the game.
 ; Lines starting with ; or # are comments. Bad or missing values fall back to the default
 ; and are noted once in castlebots.log.
 
@@ -166,7 +172,7 @@ C:\Program Files (x86)\Steam\steamapps\common\CastleCrashers\castlebots.log
 
 (If you installed the game somewhere else, it is in that same folder.)
 
-How it behaves: by default the log stays small. It records startup, errors, F7 menu changes, character select, level and boss changes, deaths, revives, and when a bot gets stuck or a catapult or door fails -- not every step a bot takes. A new session starts with a banner like ==== Castle Bots v0.8.0 ... attached ====.
+How it behaves: by default the log stays small. It records startup, errors, F7 menu changes, character select, level and boss changes, deaths, revives, and when a bot gets stuck or a catapult or door fails -- not every step a bot takes. A new session starts with a banner like ==== Castle Bots v0.8.1 ... attached ====.
 
 If castlebots.log is already over about 1 MB when the game starts, that file is renamed to castlebots.old.log (replacing any older one) and a fresh castlebots.log is started. During play the current file is rotated the same way if it reaches about 1 MB. At most those two files are kept. Copy the log out after a problem if you want to keep that session.
 

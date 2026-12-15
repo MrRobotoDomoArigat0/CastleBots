@@ -37,5 +37,4 @@ $CXX -shared -o "$OUT/dinput8.dll" "${objs[@]}" "$SRC/dinput8.def" \
   -Wl,--enable-stdcall-fixup -Wl,--dynamicbase -Wl,--nxcompat -Wl,--subsystem,windows -s \
   -luser32 -lgdi32 -ldwmapi
 
-python3 "$(dirname "$0")/scripts/scrub_paths.py" "$OUT/dinput8.dll"
 echo "Built $OUT/dinput8.dll ($(stat -c %s "$OUT/dinput8.dll") bytes)"
