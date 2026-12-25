@@ -1079,7 +1079,8 @@ static bool JobStep(BYTE* ctx) {
                 t.weight = GetNum(e, "weight", -1); t.weightPlus = GetNum(e, "weightplus", -1);   // v0.7.3-test3
                 { AsVal tv; t.tossable = (Get(e, "tossable", tv) && tv.type != kTUndef) ? (Truthy(tv) ? 1 : 0) : -1; }
                 t.holding = GetObj(e, "hostage") != nullptr;
-                t.boss = t.hitW >= 60 || t.healthMax >= 300;
+                t.nofight = GetBool(e, "nofight");
+                t.boss = GsIsBossEnemy(t.hitW, t.healthMax, t.nofight, t.eType);   // v0.8.1: not by scaled health alone
                 if (t.boss) {
                     t.mode = (int)GetNum(e, "mode"); t.stunned = GetBool(e, "stunned");
                     if (s.level == 10) { t.digging = GetBool(e, "digging"); t.spinning = GetBool(e, "spinning"); t.slapping = GetBool(e, "slapping"); }

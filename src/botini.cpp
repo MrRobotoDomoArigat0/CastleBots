@@ -12,7 +12,7 @@ static char g_testPath[MAX_PATH] = {};
 void BotIniTestSetPath(const char* path) { lstrcpynA(g_testPath, path, MAX_PATH); }
 
 static const char* kDefaultIni =
-    "; Castle Bots settings (v0.8.0). Edit with the game closed, then start the game.\r\n"
+    "; Castle Bots settings (v0.8.1). Edit with the game closed, then start the game.\r\n"
     "; Lines starting with ; or # are comments. Bad or missing values fall back to the default\r\n"
     "; and are noted once in castlebots.log.\r\n"
     "\r\n"

@@ -108,7 +108,8 @@ struct GsThing {            // enemy, pickup or breakable
     float healthMax = 0;
     int   facing = 0;           // enemies: +1 right, -1 left
     bool  grab = false, beefy = false, onground = false, nohit = false, punching = false;
-    bool  boss = false;         // large enemy (w >= 60 or health_max >= 300 or the boss health bar's target)
+    bool  boss = false;         // a real boss / big unit (GsIsBossEnemy: nofight flag, Stove Face, w >= 60, or a type-less enemy with health_max >= 300)
+    bool  nofight = false;      // v0.8.1: enemy.nofight (f_UnresponsiveDefaults: set by every large boss spawn)
     bool  flying = false;       // enemy.flying (bees; f_SpawnBee / f_BeeWalk). Bats/birds may not set this.
     int   stun = 0;             // enemy.stun_timer if present (0 if the clip has none)
     bool  blocking = false;     // enemy.blocking (shield up)
@@ -132,6 +133,20 @@ struct GsThing {            // enemy, pickup or breakable
     bool  player = false;       // v0.8.0-test1: a player stood in as the target of an arena / brawl fight
     DWORD id = 0;               // v0.8.0-test1: the enemy clip's address (stable while it lives; for once-per-enemy logs)
 };
+
+// v0.8.1: which enemies count as bosses (boss tactics, never juggled). The old rule was `w >= 60 || health_max >= 300`, but the game scales
+// enemy health by party size (x1.2 / 1.4 / 1.6 for 2 / 3 / 4 players, x10 in Insane), so with a full party Saracens, fencers, chainmail
+// knights and industrialists (190-220 base) passed 300 and were treated as bosses. Now:
+//  * nofight: every large boss spawn calls f_UnresponsiveDefaults (nofight = true) - the real boss flag;
+//  * Stove Face (e_type 18, 330 base health) stays a boss;
+//  * hit width w >= 60 (only bosses, bats, the big troll, fish and beetle set a w that big; regular knights default to 20-40);
+//  * health_max >= 300 only for enemies with no e_type / helmet (the few bosses with no w and no nofight, like the groom and the
+//    finale crab); every regular human enemy has a helmet id (e_type), so party / Insane health scaling cannot flag them.
+inline bool GsIsBossEnemy(float hitW, float healthMax, bool nofight, int eType) {
+    if (nofight || eType == 18) return true;
+    if (hitW >= 60.f) return true;
+    return eType == 0 && healthMax >= 300.f;
+}
 // v0.7.3-test3: home castle training room (LEVEL2 / LEVEL59) archery targets p_game.bullseye1..3 (f_AddObject'ed
 // objects with arrowhit_function = f_ArrowHitBullseye). An arrow sticks when its ground y is inside zone.y +- zone.h and
 // its height (y + body._y) inside hitzone.y +- hitzone.h, crossing hitzone.left from the left (f_ProjectileHitWallH).

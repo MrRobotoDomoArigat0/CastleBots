@@ -192,6 +192,59 @@ int main() {
             Check(!AirComboStep(s2, false, false, 40, 0, true, t2 + 5000, o2, 0, 0) && !strcmp(s2.endReason, "stale"), "v0.8.0-test3: a juggle not stepped for seconds (level change) ends as 'stale'");
         }
     }
+    if (Run(scen, "boss081")) {
+        printf("== v0.8.1 boss detection (party-size / Insane health scaling must not make regular enemies bosses) + refused-juggle log\n");
+        // (hitW, health_max, nofight, e_type)
+        Check(!GsIsBossEnemy(20, 190 * 1.6f, false, 16), "Saracen at 4 players (health 304, e_type 16): not a boss");
+        Check(!GsIsBossEnemy(20, 190 * 1.6f, false, 9), "fencer at 4 players (304): not a boss");
+        Check(!GsIsBossEnemy(20, 220 * 1.6f, false, 17), "chainmail knight at 4 players (352): not a boss");
+        Check(!GsIsBossEnemy(20, 220 * 1.6f, false, 11), "industrialist at 4 players (352): not a boss");
+        Check(!GsIsBossEnemy(20, 250 * 1.6f, false, 14), "brute at 4 players (400): not a boss");
+        Check(!GsIsBossEnemy(20, 190 * 10.f, false, 16), "Saracen in Insane (1900): not a boss");
+        Check(!GsIsBossEnemy(40, 80.f, false, 7), "barbarian: not a boss");
+        Check(GsIsBossEnemy(130, 350, true, 0), "war machine (w 130, nofight): boss");
+        Check(GsIsBossEnemy(20, 100, true, 0), "any nofight enemy (the real boss flag): boss");
+        Check(GsIsBossEnemy(70, 250, true, 7), "barbarian boss (w 70, helmet 7, nofight): boss");
+        Check(GsIsBossEnemy(20, 330 * 1.6f, false, 18), "Stove Face (e_type 18): still a boss (boss tactics)");
+        Check(GsIsBossEnemy(80, 1500, false, 0), "wide boss (w >= 60): boss");
+        Check(GsIsBossEnemy(20, 400, false, 0), "type-less enemy with health >= 300 and no w (the groom / finale crab): still a boss");
+        // the weight class follows: a not-boss Saracen is juggleable, a boss and Stove Face never
+        GsThing sar = Enemy(400, 300); sar.eType = 16; sar.healthMax = sar.health = 304; sar.boss = GsIsBossEnemy(sar.hitW, sar.healthMax, sar.nofight, sar.eType);
+        Check(!sar.boss && EnemyWeightClass(sar) == kWtLight, "Saracen (4 players): light, juggleable");
+        GsThing sf = Enemy(400, 300); sf.eType = 18; sf.healthMax = sf.health = 528; sf.weightPlus = 1; sf.boss = GsIsBossEnemy(sf.hitW, sf.healthMax, sf.nofight, sf.eType);
+        Check(sf.boss && EnemyWeightClass(sf) == kWtUnjuggleable, "Stove Face: boss and never juggled");
+        GsThing wm = Enemy(400, 300); wm.hitW = 130; wm.nofight = true; wm.healthMax = wm.health = 650; wm.boss = GsIsBossEnemy(wm.hitW, wm.healthMax, wm.nofight, wm.eType);
+        Check(wm.boss && EnemyWeightClass(wm) == kWtUnjuggleable, "boss: never juggled");
+        // in a fight: the Saracen gets juggled (start line in the log); a real boss is refused, with one rate-limited reason line
+        auto fightVs = [&](GsThing proto, int secs) {
+            g_Ini = BotIni(); g_Ini.airCombos = true; BotAiTestNoEntryGrace(true);
+            for (int k = 0; k < 3; ++k) BotAiReset(k);
+            g_BotConfig.slot[0].enabled = true; g_BotConfig.slot[1].enabled = false; g_BotConfig.slot[2].enabled = false;
+            ULONGLONG now = 9000000 + (ULONGLONG)secs * 1000 * 7; float px = 360; ULONGLONG jumpAt = 0; WORD prev = 0; int jumps = 0;
+            for (ULONGLONG t0 = now; now - t0 < (ULONGLONG)secs * 1000; now += 16) {
+                GameSnapshot gs = Base(1); gs.entrySeq = 7; gs.players[1].x = px; gs.players[1].level = 2; gs.players[1].magic = 0;
+                bool air = jumpAt && now - jumpAt < 650; gs.players[1].jumping = air; gs.players[1].bodyY = air ? -60.f : 0.f;
+                GsThing e = proto; e.x = px + 40; e.hitX = e.x; gs.enemies[gs.enemyCount++] = e; gs.enemiesOnScreen = 1;
+                VPadState v = BotAiTick(0, 1, gs, now);
+                WORD b = v.buttons & ~prev; prev = v.buttons;
+                if ((b & kPadA) && !air) { jumpAt = now; ++jumps; }
+            }
+            return jumps;
+        };
+        auto slurp = [&](char* buf, size_t n) { LogFlush(); memset(buf, 0, n); FILE* fp = fopen("v073test.log", "rb"); size_t r = fp ? fread(buf, 1, n - 1, fp) : 0; (void)r; if (fp) fclose(fp); };
+        static char lg[1 << 18];
+        int j1 = fightVs(sar, 20);
+        slurp(lg, sizeof(lg));
+        Check(strstr(lg, "juggle P2 eType=16 weight=0") != nullptr && j1 >= 1, "regular late-level enemy (Saracen, health 304) is juggled: start line + jump");
+        const char* mark = lg + strlen(lg);
+        int j2 = fightVs(wm, 100);
+        slurp(lg, sizeof(lg));
+        const char* after = strstr(lg, "juggle refused");
+        int lines = 0; for (const char* q = lg; (q = strstr(q, "juggle refused")) != nullptr; ++q) ++lines;
+        Check(after != nullptr && strstr(after, "boss ") != nullptr && strstr(after, "nofight=1") != nullptr && strstr(after, "hitW=130") != nullptr, "boss in reach: a 'juggle refused' line names the reason (boss), health_max, hitW, nofight");
+        Check(lines >= 1 && lines <= 4, "refused-juggle lines are rate-limited (100 s of a boss fight -> a few lines, not one per frame)");
+        (void)mark; (void)j2;
+    }
     if (Run(scen, "sandwich")) {
         printf("== sandwich decision\n");
         GameSnapshot gs = Base(1); gs.players[1].beefies = 1; gs.players[1].health = 25;

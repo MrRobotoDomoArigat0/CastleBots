@@ -75,6 +75,7 @@ struct Ai {
     ULONGLONG potReserveLogAt = 0; // v0.7.0
     AirCombo combo; ULONGLONG comboNext = 0, airComboLogAt = 0; float comboFoeX = 0, comboFoeY = 0;   // v0.7.3-test3
     bool comboPlayer = false; DWORD comboFoeId = 0, juggleIds[16] = {}; int juggleIdN = 0; ULONGLONG juggleLogAt = 0, juggleEndLogAt = 0; bool juggleLogged = false;   // v0.8.0-test1
+    unsigned jrefuse[8] = {}; ULONGLONG jrefuseAt = 0, jrefuseSameAt = 0; int jrefuseKey = -1; int jrefEType = 0, jrefCls = 0; float jrefHp = 0, jrefW = 0, jrefDx = 0, jrefDy = 0; bool jrefNoFight = false;   // v0.8.1: why juggles were refused (rate-limited summary)
     ULONGLONG beefyLogAt = 0; ULONGLONG crystalGoalAt = 0;   // v0.7.3-test3: last tick this bot was going for a purple crystal
 };
 Ai g_ai[kBotSlotCount];
@@ -220,6 +221,31 @@ float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : 
 float BandY(const Aim& m, float v) { return m.yHi - m.yLo > 24 ? Clampf(v, m.yLo + 10, m.yHi - 10) : (m.yLo + m.yHi) / 2; }
 
 VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLONG now);
+
+// ---------------------------------------------------------------- v0.8.1 juggle refusal log
+// Counts why a bot in reach of an enemy did not start an air juggle (boss flag, unjuggleable class, cooldown, in the air, facing, range, roll)
+// and writes one summary line per bot at most every 30 s. Only lines with a boss / class / roll refusal, or a long stretch of the others,
+// are written; the same top reason on the same enemy type is not repeated within 2 minutes.
+void JuggleNoteRefusal(Ai& a, const GsThing& foe, int cls, int why, float dx, float dy) {
+    if (why <= 1 || why == 6 || !a.jrefEType) { a.jrefEType = foe.eType; a.jrefCls = cls; a.jrefHp = foe.healthMax; a.jrefW = foe.hitW; a.jrefDx = dx; a.jrefDy = dy; a.jrefNoFight = foe.nofight; }
+}
+void JuggleRefusalLog(Ai& a, int pn, ULONGLONG now) {
+    if (a.jrefuseAt == 0) a.jrefuseAt = now;
+    if (now - a.jrefuseAt < 30000) return;
+    unsigned total = 0; int top = 0;
+    for (int i = 0; i < 7; ++i) { total += a.jrefuse[i]; if (a.jrefuse[i] > a.jrefuse[top]) top = i; }
+    const unsigned key = a.jrefuse[0] + a.jrefuse[1] + a.jrefuse[6];
+    const bool worth = key > 0 || total >= 200;
+    const int sig = top * 1000 + a.jrefEType;
+    if (worth && !(sig == a.jrefuseKey && now - a.jrefuseSameAt < 120000)) {
+        a.jrefuseKey = sig; a.jrefuseSameAt = now;
+        Log("bots: P%d juggle refused (last 30 s: boss %u, class %u, cooldown %u, airborne %u, facing %u, range %u, roll %u); last enemy eType=%d health_max=%g hitW=%g nofight=%d class=%s offset %d,%d",
+            pn, a.jrefuse[0], a.jrefuse[1], a.jrefuse[2], a.jrefuse[3], a.jrefuse[4], a.jrefuse[5], a.jrefuse[6],
+            a.jrefEType, (double)a.jrefHp, (double)a.jrefW, a.jrefNoFight ? 1 : 0, WeightClassName(a.jrefCls), (int)a.jrefDx, (int)a.jrefDy);
+    }
+    memset(a.jrefuse, 0, sizeof(a.jrefuse)); a.jrefuseAt = now; a.jrefEType = 0;
+}
+
 
 } // namespace
 
@@ -1831,8 +1857,14 @@ VPadState BotAiTickInner(int slot, int gamePad, const GameSnapshot& gs, ULONGLON
                         if (now - a.comboLogAt > 4000) { a.comboLogAt = now; LogDiag("ai: P%d %s air combo on enemy type %d (weight %d)", pn, WeightClassName(cls), foe->eType, (int)foe->weight); }
                         if (AirComboStep(a.combo, false, me->punching, foe->x - me->x, foe->y - me->y, true, now, out, foe->bodyY, me->bodyY)) return out;
                     }
-                } else a.comboNext = now + 400;
+                } else { a.comboNext = now + 400; ++a.jrefuse[6]; JuggleNoteRefusal(a, *foe, cls, 6, ex, foe->y - me->y); }
+            } else if (g_Ini.airCombos) {
+                // v0.8.1: why a juggle didn't start (counted here, summarised by JuggleRefusalLog at most every 30 s)
+                int why = foe->boss ? 0 : (clsPre == kWtUnjuggleable ? 1 : (now < a.comboNext ? 2 : ((me->bodyY <= -3 || me->jumping) ? 3 : (!facingOk ? 4 : 5))));
+                ++a.jrefuse[why];
+                JuggleNoteRefusal(a, *foe, clsPre, why, ex, foe->y - me->y);
             }
+            JuggleRefusalLog(a, pn, now);
             // magic: more often, cluster-aware, per-bot cooldown, staggered across bots
             if (magicReady && now >= a.magicRollAt) {
                 a.magicRollAt = now + 1000;
